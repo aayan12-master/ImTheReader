@@ -1,0 +1,157 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
+import type {
+  AccessibilitySettings,
+  AppSettings,
+  ReaderSettings,
+  ReadingGoals,
+  ReadingThemeTokens,
+  WebsiteAppearance,
+} from '../types';
+import {
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_READER_SETTINGS,
+  loadAppSettings,
+  saveAppSettings,
+} from '../storage/preferences';
+import { READING_THEMES } from '../themes/readingThemes';
+import { applyWebsiteDocumentAttributes } from '../themes/websiteTheme';
+
+interface ThemeContextValue {
+  settings: AppSettings;
+  resolvedSiteTheme: 'cream' | 'dark';
+  readingThemeTokens: ReadingThemeTokens;
+  updateSettings: (patch: Partial<AppSettings>) => void;
+  updateReaderSettings: (patch: Partial<ReaderSettings>) => void;
+  updateAccessibility: (patch: Partial<AccessibilitySettings>) => void;
+  updateGoals: (patch: Partial<ReadingGoals>) => void;
+  setWebsiteAppearance: (appearance: WebsiteAppearance) => void;
+  resetReaderDefaults: () => void;
+  restorePreferences: (next: AppSettings) => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
+  children,
+}) => {
+  const [settings, setSettings] = useState<AppSettings>(() => loadAppSettings());
+  const [resolvedSiteTheme, setResolvedSiteTheme] = useState<'cream' | 'dark'>(
+    () =>
+      applyWebsiteDocumentAttributes({
+        appearance: settings.websiteAppearance,
+        reducedMotion: settings.accessibility.reducedMotion,
+        highContrastFocus: settings.accessibility.highContrastFocus,
+      })
+  );
+
+  useEffect(() => {
+    saveAppSettings(settings);
+    const resolved = applyWebsiteDocumentAttributes({
+      appearance: settings.websiteAppearance,
+      reducedMotion: settings.accessibility.reducedMotion,
+      highContrastFocus: settings.accessibility.highContrastFocus,
+    });
+    setResolvedSiteTheme(resolved);
+  }, [settings]);
+
+  useEffect(() => {
+    if (settings.websiteAppearance !== 'system') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => {
+      const resolved = applyWebsiteDocumentAttributes({
+        appearance: 'system',
+        reducedMotion: settings.accessibility.reducedMotion,
+        highContrastFocus: settings.accessibility.highContrastFocus,
+      });
+      setResolvedSiteTheme(resolved);
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [
+    settings.websiteAppearance,
+    settings.accessibility.reducedMotion,
+    settings.accessibility.highContrastFocus,
+  ]);
+
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const updateReaderSettings = useCallback((patch: Partial<ReaderSettings>) => {
+    setSettings((prev) => ({
+      ...prev,
+      reader: { ...prev.reader, ...patch },
+    }));
+  }, []);
+
+  const updateAccessibility = useCallback(
+    (patch: Partial<AccessibilitySettings>) => {
+      setSettings((prev) => ({
+        ...prev,
+        accessibility: { ...prev.accessibility, ...patch },
+      }));
+    },
+    []
+  );
+
+  const updateGoals = useCallback((patch: Partial<ReadingGoals>) => {
+    setSettings((prev) => ({
+      ...prev,
+      goals: { ...prev.goals, ...patch },
+    }));
+  }, []);
+
+  const setWebsiteAppearance = useCallback((appearance: WebsiteAppearance) => {
+    setSettings((prev) => ({ ...prev, websiteAppearance: appearance }));
+  }, []);
+
+  const resetReaderDefaults = useCallback(() => {
+    setSettings((prev) => ({
+      ...prev,
+      reader: { ...DEFAULT_READER_SETTINGS },
+    }));
+  }, []);
+
+  const restorePreferences = useCallback((next: AppSettings) => {
+    setSettings(next);
+  }, []);
+
+  const readingThemeTokens = useMemo(
+    () =>
+      READING_THEMES[settings.reader.readingTheme] ??
+      READING_THEMES[DEFAULT_APP_SETTINGS.reader.readingTheme],
+    [settings.reader.readingTheme]
+  );
+
+  return (
+    <ThemeContext.Provider
+      value={{
+        settings,
+        resolvedSiteTheme,
+        readingThemeTokens,
+        updateSettings,
+        updateReaderSettings,
+        updateAccessibility,
+        updateGoals,
+        setWebsiteAppearance,
+        resetReaderDefaults,
+        restorePreferences,
+      }}
+    >
+      {children}
+    </ThemeContext.Provider>
+  );
+};
+
+export function useTheme(): ThemeContextValue {
+  const ctx = useContext(ThemeContext);
+  if (!ctx) throw new Error('useTheme must be used inside ThemeProvider');
+  return ctx;
+}
