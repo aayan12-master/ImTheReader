@@ -16,13 +16,15 @@ export function formatDurationMinutes(totalSeconds: number): string {
   return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`;
 }
 
+const SHORT_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+
 export function formatShortDate(timestamp?: number): string {
   if (!timestamp) return '—';
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  }).format(new Date(timestamp));
+  return SHORT_DATE_FORMATTER.format(new Date(timestamp));
 }
 
 export function formatRelativeTime(timestamp?: number): string {

@@ -1,7 +1,16 @@
-import type { BookRecord } from '../types';
-import { saveBookWithFile } from '../storage/db';
+import type { BookFormat, BookRecord } from '../types';
+import {
+  getAllBooks,
+  getBookFileBuffer,
+  saveBookWithFile,
+  updateBookRecord,
+} from '../storage/db';
 import { generateEditorialCoverDataUrl } from './coverArt';
-import { extractEpubDescription, extractPdfDescription } from './description';
+import {
+  cleanDescriptionText,
+  extractEpubDescription,
+  extractPdfDescription,
+} from './description';
 import { detectFormat } from './formats';
 import { computeSha256Hex } from './fingerprint';
 import { ensurePdfWorker } from './pdfWorker';
@@ -14,6 +23,10 @@ export interface ImportProgress {
   percent: number;
   stage: string;
 }
+
+export type ImportBookFileResult =
+  | { status: 'added'; book: BookRecord }
+  | { status: 'duplicate'; book: BookRecord };
 
 const MAX_FILE_BYTES = 150 * 1024 * 1024; // 150 MB
 
@@ -69,8 +82,8 @@ async function extractEpubDetails(
       coverDataUrl = undefined;
     }
 
-    const title = meta?.title?.trim() || fallbackTitle;
-    const author = meta?.creator?.trim() || 'Unknown Author';
+    const title = cleanDescriptionText(meta?.title ?? '') || fallbackTitle;
+    const author = cleanDescriptionText(meta?.creator ?? '') || 'Unknown Author';
     const description = await extractEpubDescription({
       book,
       rawMetaDescription: meta?.description,
@@ -109,7 +122,8 @@ async function extractPdfDetails(
   coverDataUrl?: string;
 }> {
   const pdfjs = await ensurePdfWorker();
-  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer.slice(0)) });
+  // Caller passes a dedicated sliced ArrayBuffer for pdf.js worker ownership
+  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
   const pdfDoc = await loadingTask.promise;
 
   try {
@@ -173,10 +187,54 @@ async function extractPdfDetails(
   }
 }
 
+async function findMatchingExistingBookByHash(params: {
+  sha256: string;
+  fileSize: number;
+  format: BookFormat;
+  knownBooks?: BookRecord[];
+}): Promise<BookRecord | undefined> {
+  const { sha256, fileSize, format, knownBooks } = params;
+  const targetHash = sha256.toLowerCase();
+
+  const candidateList = knownBooks ?? (await getAllBooks());
+  const candidates = new Map<string, BookRecord>();
+  for (const b of candidateList) {
+    candidates.set(b.id, b);
+  }
+
+  for (const book of candidates.values()) {
+    if (book.contentSha256?.toLowerCase() === targetHash) {
+      return book;
+    }
+  }
+
+  // Fallback for legacy imported books lacking cached contentSha256
+  for (const book of candidates.values()) {
+    if (
+      !book.contentSha256 &&
+      book.fileSize === fileSize &&
+      book.format === format
+    ) {
+      const existingBuf = await getBookFileBuffer(book.id);
+      if (!existingBuf) continue;
+      const computed = (await computeSha256Hex(existingBuf)).toLowerCase();
+      await updateBookRecord({ ...book, contentSha256: computed }).catch(
+        () => undefined
+      );
+      if (computed === targetHash) {
+        return { ...book, contentSha256: computed };
+      }
+    }
+  }
+
+  return undefined;
+}
+
 export async function importBookFile(
   file: File,
-  onProgress?: (progress: ImportProgress) => void
-): Promise<BookRecord> {
+  onProgress?: (progress: ImportProgress) => void,
+  options?: { knownBooks?: BookRecord[] }
+): Promise<ImportBookFileResult> {
   const format = detectFormat(file.name);
   if (!format) {
     throw new Error(
@@ -202,6 +260,23 @@ export async function importBookFile(
 
   const buffer = await file.arrayBuffer();
   const contentSha256 = await computeSha256Hex(buffer);
+
+  const duplicateBook = await findMatchingExistingBookByHash({
+    sha256: contentSha256,
+    fileSize: buffer.byteLength,
+    format,
+    knownBooks: options?.knownBooks,
+  });
+
+  if (duplicateBook) {
+    onProgress?.({
+      fileName: file.name,
+      percent: 100,
+      stage: 'Already in library',
+    });
+    return { status: 'duplicate', book: duplicateBook };
+  }
+
   const fallbackTitle = cleanFileTitle(file.name) || 'Untitled Book';
   const id = `book-${crypto.randomUUID()}`;
   const now = Date.now();
@@ -305,5 +380,5 @@ export async function importBookFile(
     stage: 'Ready to read',
   });
 
-  return record;
+  return { status: 'added', book: record };
 }

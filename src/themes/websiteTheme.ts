@@ -19,6 +19,7 @@ export function applyWebsiteDocumentAttributes(params: {
   appearance: WebsiteAppearance;
   reducedMotion: boolean;
   highContrastFocus: boolean;
+  largerTouchTargets?: boolean;
 }): 'cream' | 'dark' {
   const resolved = resolveWebsiteTheme(params.appearance);
   if (typeof document !== 'undefined') {
@@ -31,6 +32,10 @@ export function applyWebsiteDocumentAttributes(params: {
     root.setAttribute(
       'data-high-contrast-focus',
       params.highContrastFocus ? 'true' : 'false'
+    );
+    root.setAttribute(
+      'data-larger-touch-targets',
+      params.largerTouchTargets ? 'true' : 'false'
     );
   }
   return resolved;

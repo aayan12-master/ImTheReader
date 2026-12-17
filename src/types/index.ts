@@ -151,8 +151,6 @@ export interface BookRecord {
   progress: BookLocation;
   readingSeconds: number;
   epubLocationsCache?: string;
-  catalogId?: string;
-  isSample?: boolean;
 }
 
 export interface Bookmark {

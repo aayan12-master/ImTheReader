@@ -48,6 +48,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
         appearance: settings.websiteAppearance,
         reducedMotion: settings.accessibility.reducedMotion,
         highContrastFocus: settings.accessibility.highContrastFocus,
+        largerTouchTargets: settings.accessibility.largerTouchTargets,
       })
   );
 
@@ -57,6 +58,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       appearance: settings.websiteAppearance,
       reducedMotion: settings.accessibility.reducedMotion,
       highContrastFocus: settings.accessibility.highContrastFocus,
+      largerTouchTargets: settings.accessibility.largerTouchTargets,
     });
     setResolvedSiteTheme(resolved);
   }, [settings]);
@@ -69,6 +71,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
         appearance: 'system',
         reducedMotion: settings.accessibility.reducedMotion,
         highContrastFocus: settings.accessibility.highContrastFocus,
+        largerTouchTargets: settings.accessibility.largerTouchTargets,
       });
       setResolvedSiteTheme(resolved);
     };
@@ -78,6 +81,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
     settings.websiteAppearance,
     settings.accessibility.reducedMotion,
     settings.accessibility.highContrastFocus,
+    settings.accessibility.largerTouchTargets,
   ]);
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
@@ -130,21 +134,35 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
     [settings.reader.readingTheme]
   );
 
+  const contextValue = useMemo<ThemeContextValue>(
+    () => ({
+      settings,
+      resolvedSiteTheme,
+      readingThemeTokens,
+      updateSettings,
+      updateReaderSettings,
+      updateAccessibility,
+      updateGoals,
+      setWebsiteAppearance,
+      resetReaderDefaults,
+      restorePreferences,
+    }),
+    [
+      settings,
+      resolvedSiteTheme,
+      readingThemeTokens,
+      updateSettings,
+      updateReaderSettings,
+      updateAccessibility,
+      updateGoals,
+      setWebsiteAppearance,
+      resetReaderDefaults,
+      restorePreferences,
+    ]
+  );
+
   return (
-    <ThemeContext.Provider
-      value={{
-        settings,
-        resolvedSiteTheme,
-        readingThemeTokens,
-        updateSettings,
-        updateReaderSettings,
-        updateAccessibility,
-        updateGoals,
-        setWebsiteAppearance,
-        resetReaderDefaults,
-        restorePreferences,
-      }}
-    >
+    <ThemeContext.Provider value={contextValue}>
       {children}
     </ThemeContext.Provider>
   );

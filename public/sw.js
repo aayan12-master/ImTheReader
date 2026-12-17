@@ -1,4 +1,8 @@
-const CACHE_NAME = 'imthereader-shell-v1';
+const CACHE_PREFIX = 'imthereader-shell-';
+const CACHE_TOKEN = '__IMTHEREADER_SW_CACHE__';
+const CACHE_NAME = CACHE_TOKEN.startsWith('__')
+  ? 'imthereader-shell-v1'
+  : CACHE_TOKEN;
 
 const SCOPE_URL = self.registration.scope;
 const toScopedUrl = (path) => new URL(path, SCOPE_URL).toString();
@@ -7,7 +11,12 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const precacheUrls = new Set([toScopedUrl('./'), toScopedUrl('index.html')]);
+      const precacheUrls = new Set([
+        toScopedUrl('./'),
+        toScopedUrl('index.html'),
+        toScopedUrl('manifest.webmanifest'),
+        toScopedUrl('icon.svg'),
+      ]);
 
       try {
         const manifestRes = await fetch(toScopedUrl('precache-manifest.json'), {
@@ -44,7 +53,7 @@ self.addEventListener('activate', (event) => {
       const keys = await caches.keys();
       await Promise.all(
         keys
-          .filter((key) => key.startsWith('imthereader-') && key !== CACHE_NAME)
+          .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
           .map((key) => caches.delete(key))
       );
       await self.clients.claim();

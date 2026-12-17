@@ -23,11 +23,20 @@ import {
   type ParsedTxtChapter,
 } from '../../books/txtParser';
 import {
+  computeTxtProgressPercentage,
+  partitionParagraphHighlights,
+} from '../../books/progress';
+import {
   COLUMN_WIDTH_MAP,
   getFontCss,
   getNavPulseColors,
 } from '../../themes/readingThemes';
-import { createTapTracker } from '../../utils/readerGestures';
+import {
+  areReaderPropsEqual,
+  createSwipeTracker,
+  createTapTracker,
+} from '../../utils/readerGestures';
+import { usePageTurnTransition } from '../../hooks/usePageTurnTransition';
 import type { SelectionDraft } from './HighlightPopover';
 
 export interface TxtReaderHandle {
@@ -73,6 +82,52 @@ interface ParagraphMeta {
   text: string;
   charStart: number;
   charEnd: number;
+}
+
+interface TxtPageSlice {
+  paraIndex: number;
+  textStart: number;
+  textEnd: number;
+}
+
+function findWordSplitPoints(text: string): number[] {
+  const points: number[] = [];
+  const regex = /\s+/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > 0) {
+      points.push(match.index + match[0].length);
+    }
+  }
+  points.push(text.length);
+  return points;
+}
+
+function findSliceForTarget(
+  safePages: TxtPageSlice[][],
+  targetMeta: ParagraphMeta,
+  charOffset?: number
+): number {
+  const localOff =
+    charOffset !== undefined && Number.isFinite(charOffset)
+      ? Math.max(0, Math.min(targetMeta.text.length, charOffset - targetMeta.charStart))
+      : undefined;
+
+  if (localOff !== undefined) {
+    const exact = safePages.findIndex((slices) =>
+      slices.some(
+        (s) =>
+          s.paraIndex === targetMeta.index &&
+          localOff >= s.textStart &&
+          localOff <= s.textEnd
+      )
+    );
+    if (exact >= 0) return exact;
+  }
+
+  return safePages.findIndex((slices) =>
+    slices.some((s) => s.paraIndex === targetMeta.index)
+  );
 }
 
 function buildParagraphMetas(chapter: ParsedTxtChapter): ParagraphMeta[] {
@@ -176,7 +231,8 @@ interface TxtPulseRect {
   height: number;
 }
 
-export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
+export const TxtReaderView = React.memo(
+  forwardRef<TxtReaderHandle, TxtReaderViewProps>(
   (
     {
       bookRecord,
@@ -197,6 +253,9 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
     const viewportRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
     const tapTrackerRef = useRef(createTapTracker());
+    const swipeTrackerRef = useRef(createSwipeTracker());
+    const isPaginated = readerSettings.epubFlow === 'paginated';
+    const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isPaginated);
 
     const parsed = useMemo(() => {
       const text = new TextDecoder('utf-8').decode(buffer);
@@ -209,7 +268,12 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
       return Math.max(0, Math.min(parsed.chapters.length - 1, start));
     });
     const [pageIndex, setPageIndex] = useState(0);
-    const [pages, setPages] = useState<number[][]>(() => [[0]]);
+    const [pages, setPages] = useState<TxtPageSlice[][]>(() => [
+      [{ paraIndex: 0, textStart: 0, textEnd: 0 }],
+    ]);
+    const [isPaginatingState, setIsPaginatingState] = useState(
+      readerSettings.epubFlow === 'paginated'
+    );
     const [viewportSize, setViewportSize] = useState({ width: 720, height: 640 });
     const [scrolledAnchor, setScrolledAnchor] = useState<{
       paraIndex: number;
@@ -300,6 +364,11 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
         pendingOffsetRef.current = req.charOffset;
         anchorParaRef.current = targetParaIndex;
 
+        const foundPage = findSliceForTarget(
+          pages,
+          targetMeta ?? { index: targetParaIndex, text: '', charStart: 0, charEnd: 0 },
+          req.charOffset
+        );
         if (clampedChap !== chapterIndex) {
           if (readerSettings.epubFlow === 'paginated') {
             isPaginatingRef.current = true;
@@ -309,9 +378,6 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
           setScrolledAnchor({ paraIndex: targetParaIndex, scrollRatio: 0 });
         } else if (readerSettings.epubFlow === 'paginated') {
           if (!isPaginatingRef.current) {
-            const foundPage = pages.findIndex((pList) =>
-              pList.includes(targetParaIndex)
-            );
             if (foundPage >= 0) {
               pendingOffsetRef.current = undefined;
               setPageIndex(foundPage);
@@ -401,29 +467,58 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
 
       if (readerSettings.epubFlow === 'scrolled') {
         isPaginatingRef.current = false;
+        setIsPaginatingState(false);
         clearPulse();
-        const allIdx = paragraphMetas.map((p) => p.index);
-        setPages([allIdx]);
+        const allSlices: TxtPageSlice[] = paragraphMetas.map((p) => ({
+          paraIndex: p.index,
+          textStart: 0,
+          textEnd: p.text.length,
+        }));
+        setPages([allSlices]);
         setPageIndex(0);
-        if (
-          !pendingNavRef.current &&
-          pendingOffsetRef.current === undefined &&
-          anchorParaRef.current > 0
-        ) {
-          const targetIdx = anchorParaRef.current;
-          requestAnimationFrame(() => {
-            if (rev !== paginationRevisionRef.current) return;
-            const el = contentRef.current?.querySelector(
-              `[data-para-index="${targetIdx}"]`
+
+        const initialRatio =
+          initialJump === undefined &&
+          bookRecord.progress.chapterIndex === chapterIndex
+            ? bookRecord.progress.scrollRatio
+            : undefined;
+        const targetOffset = pendingOffsetRef.current;
+        pendingOffsetRef.current = undefined;
+
+        if (!pendingNavRef.current) {
+          if (anchorParaRef.current > 0 || (targetOffset !== undefined && targetOffset > 0)) {
+            const resolved = resolveTargetParagraphMeta(
+              paragraphMetas,
+              targetOffset,
+              anchorParaRef.current
             );
-            el?.scrollIntoView({ block: 'start' });
-          });
+            const targetIdx = resolved?.index ?? anchorParaRef.current;
+            anchorParaRef.current = targetIdx;
+            requestAnimationFrame(() => {
+              if (rev !== paginationRevisionRef.current) return;
+              const el = contentRef.current?.querySelector(
+                `[data-para-index="${targetIdx}"]`
+              );
+              el?.scrollIntoView({ block: 'start' });
+            });
+          } else if (initialRatio !== undefined && initialRatio > 0.01) {
+            requestAnimationFrame(() => {
+              if (rev !== paginationRevisionRef.current) return;
+              const vp = viewportRef.current;
+              if (!vp) return;
+              const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+              if (maxScroll > 0) {
+                vp.scrollTop = Math.round(maxScroll * Math.min(1, initialRatio));
+              }
+            });
+          }
         }
         return;
       }
 
       let cancelled = false;
       isPaginatingRef.current = true;
+      setIsPaginatingState(true);
       const runPagination = async () => {
         try {
           await document.fonts?.ready;
@@ -477,44 +572,151 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
         const headingHeight = headerEl.getBoundingClientRect().height + 28;
         measurer.innerHTML = '';
 
-        const nextPages: number[][] = [];
-        let currentPageParas: number[] = [];
+        const nextPages: TxtPageSlice[][] = [];
+        let currentPageSlices: TxtPageSlice[] = [];
         let currentHeight = headingHeight;
         const paraSpacingPx =
           readerSettings.paragraphSpacing * readerSettings.fontSize;
 
+        const measureSliceHeight = (sliceText: string, includeSpacing: boolean) => {
+          const pEl = document.createElement('p');
+          pEl.textContent = sliceText;
+          pEl.style.margin = '0';
+          measurer.appendChild(pEl);
+          const height =
+            pEl.getBoundingClientRect().height +
+            (includeSpacing ? paraSpacingPx : 0);
+          measurer.removeChild(pEl);
+          return height;
+        };
+
+        // Batch-mount all chapter paragraphs once so the browser computes heights
+        // in a single layout pass instead of N interleaved synchronous reflows.
+        const batchFrag = document.createDocumentFragment();
+        const measuredNodes: HTMLParagraphElement[] = [];
         for (const meta of paragraphMetas) {
           const pEl = document.createElement('p');
           pEl.textContent = meta.text;
           pEl.style.margin = '0';
-          measurer.appendChild(pEl);
-          const h = pEl.getBoundingClientRect().height + paraSpacingPx;
-          measurer.removeChild(pEl);
+          batchFrag.appendChild(pEl);
+          measuredNodes.push(pEl);
+        }
+        measurer.appendChild(batchFrag);
+        const rawHeights = measuredNodes.map(
+          (node) => node.getBoundingClientRect().height + paraSpacingPx
+        );
+        measurer.innerHTML = '';
 
-          if (
-            currentPageParas.length > 0 &&
-            currentHeight + h > availHeight
-          ) {
-            nextPages.push(currentPageParas);
-            currentPageParas = [meta.index];
-            currentHeight = h;
-          } else {
-            currentPageParas.push(meta.index);
-            currentHeight += h;
+        for (let idx = 0; idx < paragraphMetas.length; idx++) {
+          const meta = paragraphMetas[idx];
+          const h = rawHeights[idx] ?? paraSpacingPx;
+
+          // If single paragraph fits within one page budget, pack whole paragraph normally
+          if (h <= availHeight) {
+            if (
+              currentPageSlices.length > 0 &&
+              currentHeight + h > availHeight
+            ) {
+              nextPages.push(currentPageSlices);
+              currentPageSlices = [
+                {
+                  paraIndex: meta.index,
+                  textStart: 0,
+                  textEnd: meta.text.length,
+                },
+              ];
+              currentHeight = h;
+            } else {
+              currentPageSlices.push({
+                paraIndex: meta.index,
+                textStart: 0,
+                textEnd: meta.text.length,
+              });
+              currentHeight += h;
+            }
+            continue;
+          }
+
+          // Paragraph is taller than an entire page: flush prior page content if any,
+          // then binary-search word boundaries so each slice fits cleanly without overflowing.
+          const firstAvail =
+            currentPageSlices.length === 0 && nextPages.length === 0
+              ? Math.max(120, availHeight - headingHeight)
+              : availHeight;
+          if (currentPageSlices.length > 0) {
+            nextPages.push(currentPageSlices);
+            currentPageSlices = [];
+            currentHeight = 0;
+          }
+
+          const splitPoints = findWordSplitPoints(meta.text);
+          let cursor = 0;
+          let isFirstSliceOfPage0 = nextPages.length === 0;
+
+          while (cursor < meta.text.length) {
+            const pageBudget = isFirstSliceOfPage0 ? firstAvail : availHeight;
+            const remainingSplits = splitPoints.filter((pt) => pt > cursor);
+            let chosenEnd = meta.text.length;
+
+            if (remainingSplits.length > 1) {
+              let low = 0;
+              let high = remainingSplits.length - 1;
+              let best = remainingSplits[0];
+              while (low <= high) {
+                const mid = (low + high) >> 1;
+                const candEnd = remainingSplits[mid];
+                const candidateHeight = measureSliceHeight(
+                  meta.text.slice(cursor, candEnd),
+                  candEnd === meta.text.length
+                );
+                if (candidateHeight <= pageBudget) {
+                  best = candEnd;
+                  low = mid + 1;
+                } else {
+                  high = mid - 1;
+                }
+              }
+              chosenEnd = best;
+            }
+
+            if (chosenEnd <= cursor) {
+              // Single huge word fallback to guarantee forward progress
+              chosenEnd = Math.min(meta.text.length, cursor + Math.max(40, Math.floor(meta.text.length / 4)));
+            }
+
+            const sliceItem: TxtPageSlice = {
+              paraIndex: meta.index,
+              textStart: cursor,
+              textEnd: chosenEnd,
+            };
+
+            if (chosenEnd < meta.text.length) {
+              nextPages.push([sliceItem]);
+              isFirstSliceOfPage0 = false;
+            } else {
+              const tailH = measureSliceHeight(meta.text.slice(cursor, chosenEnd), true);
+              currentPageSlices = [sliceItem];
+              currentHeight = tailH;
+            }
+            cursor = chosenEnd;
           }
         }
 
-        if (currentPageParas.length > 0) {
-          nextPages.push(currentPageParas);
+        if (currentPageSlices.length > 0) {
+          nextPages.push(currentPageSlices);
         }
 
         document.body.removeChild(measurer);
 
         if (cancelled || rev !== paginationRevisionRef.current) return;
 
-        const safePages = nextPages.length > 0 ? nextPages : [[0]];
+        const safePages: TxtPageSlice[][] =
+          nextPages.length > 0
+            ? nextPages
+            : [[{ paraIndex: 0, textStart: 0, textEnd: 0 }]];
         isPaginatingRef.current = false;
         setPages(safePages);
+        setIsPaginatingState(false);
 
         // 1) Explicit character-offset or paragraph target (bookmark / highlight / search)
         const pendingNav = pendingNavRef.current;
@@ -528,9 +730,7 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
             paraIdx
           );
           if (targetMeta) {
-            const foundPage = safePages.findIndex((pList) =>
-              pList.includes(targetMeta.index)
-            );
+            const foundPage = findSliceForTarget(safePages, targetMeta, off);
             if (foundPage >= 0) {
               anchorParaRef.current = targetMeta.index;
               setPageIndex(foundPage);
@@ -545,15 +745,15 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
 
         // 2) Keep anchored to the reader's current paragraph across typography reflows
         const anchorPara = anchorParaRef.current;
-        const anchoredPage = safePages.findIndex((pList) =>
-          pList.includes(anchorPara)
+        const anchoredPage = safePages.findIndex((slices) =>
+          slices.some((s) => s.paraIndex === anchorPara)
         );
         if (anchoredPage >= 0) {
           setPageIndex(anchoredPage);
         } else {
           setPageIndex((prev) => {
             const clamped = Math.min(prev, safePages.length - 1);
-            anchorParaRef.current = safePages[clamped]?.[0] ?? 0;
+            anchorParaRef.current = safePages[clamped]?.[0]?.paraIndex ?? 0;
             return clamped;
           });
         }
@@ -567,7 +767,14 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
       bookRecord.title,
       chapter,
       paragraphMetas,
-      readerSettings,
+      readerSettings.epubFlow,
+      readerSettings.fontFamily,
+      readerSettings.fontSize,
+      readerSettings.lineHeight,
+      readerSettings.letterSpacing,
+      readerSettings.paragraphSpacing,
+      readerSettings.columnWidth,
+      readerSettings.textAlign,
       viewportSize.width,
       effectiveViewportHeight,
       colMaxWidth,
@@ -628,36 +835,39 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
         }
 
         if (!targetRange && targetMeta) {
-          const paraLen = targetMeta.text.length;
+          const sliceStart = Number(paraEl.dataset.sliceStart ?? '0');
+          const sliceEnd = Number(paraEl.dataset.sliceEnd ?? String(targetMeta.text.length));
+          const sliceLen = Math.max(0, sliceEnd - sliceStart);
+          const sliceBaseChar = targetMeta.charStart + sliceStart;
           if (req.kind === 'highlight' && req.charOffset !== undefined) {
             const localStart = Math.max(
               0,
-              Math.min(paraLen, req.charOffset - targetMeta.charStart)
+              Math.min(sliceLen, req.charOffset - sliceBaseChar)
             );
             const localEnd =
               req.endOffset !== undefined
                 ? Math.max(
                     localStart + 1,
-                    Math.min(paraLen, req.endOffset - targetMeta.charStart)
+                    Math.min(sliceLen, req.endOffset - sliceBaseChar)
                   )
-                : Math.min(paraLen, localStart + 90);
+                : Math.min(sliceLen, localStart + 90);
             targetRange = createRangeInParagraph(paraEl, localStart, localEnd);
           } else if (req.charOffset !== undefined) {
             const localStart = Math.max(
               0,
-              Math.min(paraLen, req.charOffset - targetMeta.charStart)
+              Math.min(sliceLen, req.charOffset - sliceBaseChar)
             );
-            const localEnd = Math.min(paraLen, localStart + 90);
+            const localEnd = Math.min(sliceLen, localStart + 90);
             targetRange = createRangeInParagraph(
               paraEl,
-              localStart === paraLen ? Math.max(0, paraLen - 70) : localStart,
-              localEnd === localStart ? paraLen : localEnd
+              localStart === sliceLen ? Math.max(0, sliceLen - 70) : localStart,
+              localEnd === localStart ? sliceLen : localEnd
             );
           } else {
             targetRange = createRangeInParagraph(
               paraEl,
               0,
-              Math.min(paraLen, 90)
+              Math.min(sliceLen, 90)
             );
           }
         }
@@ -759,25 +969,30 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
         pgIdx: number,
         totalPgs: number,
         scrollRatioOverride?: number
-      ) => {
-        const base = chapIdx / totalChapters;
-        const span = 1 / totalChapters;
-        const within =
-          readerSettings.epubFlow === 'scrolled'
-            ? scrollRatioOverride ?? 0
-            : (pgIdx + 1) / Math.max(1, totalPgs);
-        return Math.max(1, Math.min(100, Math.round((base + span * within) * 100)));
-      },
+      ) =>
+        computeTxtProgressPercentage({
+          chapterIndex: chapIdx,
+          totalChapters,
+          pageIndex: pgIdx,
+          totalPagesInChapter: totalPgs,
+          flow: readerSettings.epubFlow,
+          scrollRatio: scrollRatioOverride,
+        }),
       [totalChapters, readerSettings.epubFlow]
     );
 
     useEffect(() => {
+      if (readerSettings.epubFlow === 'paginated' && isPaginatingState) {
+        return;
+      }
       const isScrolled = readerSettings.epubFlow === 'scrolled';
+      const firstSlice = pages[pageIndex]?.[0];
       const activeParaIndex = isScrolled
         ? scrolledAnchor.paraIndex
-        : pages[pageIndex]?.[0] ?? 0;
+        : firstSlice?.paraIndex ?? 0;
       const activeMeta = paragraphMetas[activeParaIndex] ?? paragraphMetas[0];
-      const charOffset = activeMeta?.charStart ?? 0;
+      const sliceOffset = isScrolled ? 0 : firstSlice?.textStart ?? 0;
+      const charOffset = (activeMeta?.charStart ?? 0) + sliceOffset;
       const pct = computePercentage(
         chapterIndex,
         pageIndex,
@@ -807,6 +1022,7 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
       paragraphMetas,
       scrolledAnchor,
       readerSettings.epubFlow,
+      isPaginatingState,
       computePercentage,
       onLocationChange,
     ]);
@@ -832,16 +1048,19 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
       }
       if (pageIndex < pages.length - 1) {
         const nextPg = pageIndex + 1;
-        anchorParaRef.current = pages[nextPg]?.[0] ?? 0;
+        anchorParaRef.current = pages[nextPg]?.[0]?.paraIndex ?? 0;
+        triggerTurn('next');
         setPageIndex(nextPg);
       } else if (chapterIndex < parsed.chapters.length - 1) {
         anchorParaRef.current = 0;
+        triggerTurn('next');
         setChapterIndex((c) => c + 1);
         setPageIndex(0);
       }
     }, [
       clearPulse,
       clearSelection,
+      triggerTurn,
       readerSettings.epubFlow,
       pageIndex,
       pages,
@@ -866,16 +1085,19 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
       }
       if (pageIndex > 0) {
         const prevPg = pageIndex - 1;
-        anchorParaRef.current = pages[prevPg]?.[0] ?? 0;
+        anchorParaRef.current = pages[prevPg]?.[0]?.paraIndex ?? 0;
+        triggerTurn('prev');
         setPageIndex(prevPg);
       } else if (chapterIndex > 0) {
         anchorParaRef.current = 0;
+        triggerTurn('prev');
         setChapterIndex((c) => c - 1);
         setPageIndex(0);
       }
     }, [
       clearPulse,
       clearSelection,
+      triggerTurn,
       readerSettings.epubFlow,
       pageIndex,
       pages,
@@ -930,8 +1152,12 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
 
       if (!startParaEl || !endParaEl) return;
 
-      const startParaBase = Number(startParaEl.dataset.paraStart ?? '0');
-      const endParaBase = Number(endParaEl.dataset.paraStart ?? '0');
+      const startParaBase =
+        Number(startParaEl.dataset.paraStart ?? '0') +
+        Number(startParaEl.dataset.sliceStart ?? '0');
+      const endParaBase =
+        Number(endParaEl.dataset.paraStart ?? '0') +
+        Number(endParaEl.dataset.sliceStart ?? '0');
 
       const startOffset =
         startParaBase +
@@ -957,7 +1183,14 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
         startOffset,
         endOffset,
         locationLabel: chapter.title,
-        percentage: computePercentage(chapterIndex, pageIndex, totalPagesInChap),
+        percentage: computePercentage(
+          chapterIndex,
+          pageIndex,
+          totalPagesInChap,
+          readerSettings.epubFlow === 'scrolled'
+            ? scrolledAnchor.scrollRatio
+            : undefined
+        ),
       });
     };
 
@@ -966,57 +1199,53 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
       [highlights, chapterIndex]
     );
 
-    const renderParagraphText = (meta: ParagraphMeta) => {
-      const overlapping = chapterHighlights
-        .filter(
-          (h) =>
-            h.startOffset !== undefined &&
-            h.endOffset !== undefined &&
-            h.endOffset > meta.charStart &&
-            h.startOffset < meta.charEnd
-        )
-        .sort((a, b) => (a.startOffset ?? 0) - (b.startOffset ?? 0));
-
-      if (overlapping.length === 0) return meta.text;
-
-      const boundaries = new Set<number>([0, meta.text.length]);
-      for (const hl of overlapping) {
-        const relStart = Math.max(0, (hl.startOffset ?? 0) - meta.charStart);
-        const relEnd = Math.min(
-          meta.text.length,
-          (hl.endOffset ?? 0) - meta.charStart
-        );
-        if (relEnd > relStart) {
-          boundaries.add(relStart);
-          boundaries.add(relEnd);
-        }
+    const renderParagraphText = (
+      meta: ParagraphMeta,
+      sliceStart = 0,
+      sliceEnd = meta.text.length
+    ) => {
+      const segments = partitionParagraphHighlights(
+        chapterHighlights,
+        meta.charStart,
+        sliceStart,
+        sliceEnd
+      );
+      if (segments.length === 0) return null;
+      if (segments.length === 1 && segments[0].covering.length === 0) {
+        return meta.text.slice(sliceStart, sliceEnd);
       }
 
-      const sortedBounds = Array.from(boundaries).sort((a, b) => a - b);
-      const nodes: React.ReactNode[] = [];
-
-      for (let i = 0; i < sortedBounds.length - 1; i++) {
-        const segStart = sortedBounds[i];
-        const segEnd = sortedBounds[i + 1];
-        if (segEnd <= segStart) continue;
-
-        const covering = overlapping.filter((hl) => {
-          const relStart = Math.max(0, (hl.startOffset ?? 0) - meta.charStart);
-          const relEnd = Math.min(
-            meta.text.length,
-            (hl.endOffset ?? 0) - meta.charStart
-          );
-          return relStart <= segStart && relEnd >= segEnd;
-        });
-
+      return segments.map(({ start: segStart, end: segEnd, covering }) => {
         if (covering.length === 0) {
-          nodes.push(meta.text.slice(segStart, segEnd));
-          continue;
+          return meta.text.slice(segStart, segEnd);
         }
 
         const primaryHl = covering[covering.length - 1];
-        const swatch = tokens.highlightColors[primaryHl.color];
-        nodes.push(
+        const primarySwatch = tokens.highlightColors[primaryHl.color];
+        const outerSwatch = tokens.highlightColors[covering[0].color];
+
+        const bgStyle: React.CSSProperties =
+          covering.length > 1
+            ? {
+                backgroundImage: `linear-gradient(135deg, ${covering
+                  .map((hl, idx) => {
+                    const c = tokens.highlightColors[hl.color].bg;
+                    const startPct = Math.round((idx / covering.length) * 100);
+                    const endPct = Math.round(((idx + 1) / covering.length) * 100);
+                    return `${c} ${startPct}%, ${c} ${endPct}%`;
+                  })
+                  .join(', ')})`,
+                color: tokens.primaryText,
+                borderTop: `1.5px dashed ${outerSwatch.border}`,
+                borderBottom: `2px solid ${primarySwatch.border}`,
+              }
+            : {
+                backgroundColor: primarySwatch.bg,
+                color: tokens.primaryText,
+                borderBottom: `2px solid ${primarySwatch.border}`,
+              };
+
+        return (
           <mark
             key={`${primaryHl.id}-${segStart}-${segEnd}`}
             data-highlight-id={primaryHl.id}
@@ -1029,25 +1258,27 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
                 y: r.top,
               });
             }}
-            title={primaryHl.note || 'Click to edit highlight'}
-            style={{
-              backgroundColor: swatch.bg,
-              color: tokens.primaryText,
-              borderBottom: `2px solid ${swatch.border}`,
-            }}
+            title={
+              covering.length > 1
+                ? `${covering.length} overlapping highlights — ${primaryHl.note || 'Click to edit'}`
+                : primaryHl.note || 'Click to edit highlight'
+            }
+            style={bgStyle}
             className="cursor-pointer rounded-[2px] px-0.5 py-[1px]"
           >
             {meta.text.slice(segStart, segEnd)}
           </mark>
         );
-      }
-
-      return nodes;
+      });
     };
 
-    const visibleIndices =
+    const visibleSlices: TxtPageSlice[] =
       readerSettings.epubFlow === 'scrolled'
-        ? paragraphMetas.map((m) => m.index)
+        ? paragraphMetas.map((m) => ({
+            paraIndex: m.index,
+            textStart: 0,
+            textEnd: m.text.length,
+          }))
         : pages[pageIndex] ?? [];
 
     const showChapterHeading =
@@ -1055,25 +1286,47 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
     const pulseColors = pulseRects.length > 0 ? getNavPulseColors(tokens) : null;
 
     return (
-      <div
-        ref={viewportRef}
-        onPointerDown={(e) =>
-          tapTrackerRef.current.recordPointerDown(
-            e.clientX,
-            e.clientY,
-            e.pointerType,
-            window.getSelection()
-          )
-        }
-        onClick={(e) => {
-          const { shouldToggle } = tapTrackerRef.current.consumeTap(
-            e.clientX,
-            e.clientY,
-            e.target,
-            window.getSelection()
-          );
-          if (shouldToggle) onTapToggleChrome();
-        }}
+      <div className="relative h-full w-full overflow-hidden">
+        <div ref={stageRef} className="h-full w-full">
+          <div
+            ref={viewportRef}
+            style={{ touchAction: isPaginated ? 'pan-y' : 'auto' }}
+            onPointerDown={(e) => {
+              const sel = window.getSelection();
+              tapTrackerRef.current.recordPointerDown(
+                e.clientX,
+                e.clientY,
+                e.pointerType,
+                sel
+              );
+              swipeTrackerRef.current.recordStart(
+                e.clientX,
+                e.clientY,
+                e.pointerType,
+                e.target,
+                sel
+              );
+            }}
+            onPointerUp={(e) => {
+              const dir = swipeTrackerRef.current.consumeSwipe(
+                e.clientX,
+                e.clientY,
+                window.getSelection(),
+                isPaginated
+              );
+              if (dir === 'next') goNext();
+              else if (dir === 'prev') goPrev();
+            }}
+            onPointerCancel={() => swipeTrackerRef.current.reset()}
+            onClick={(e) => {
+              const { shouldToggle } = tapTrackerRef.current.consumeTap(
+                e.clientX,
+                e.clientY,
+                e.target,
+                window.getSelection()
+              );
+              if (shouldToggle) onTapToggleChrome();
+            }}
         onScroll={(e) => {
           const el = e.currentTarget;
           onScrollActivity?.(el.scrollTop, el.clientHeight, el.scrollHeight);
@@ -1089,18 +1342,32 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
               const vpRect = vp.getBoundingClientRect();
               const paraEls = content.querySelectorAll<HTMLElement>('[data-para-index]');
               let topParaIdx = 0;
-              for (const pEl of paraEls) {
-                if (pEl.getBoundingClientRect().bottom > vpRect.top + 8) {
-                  topParaIdx = Number(pEl.dataset.paraIndex ?? '0');
-                  break;
+              if (paraEls.length > 0) {
+                let low = 0;
+                let high = paraEls.length - 1;
+                let best = paraEls.length - 1;
+                while (low <= high) {
+                  const mid = (low + high) >> 1;
+                  if (paraEls[mid].getBoundingClientRect().bottom > vpRect.top + 8) {
+                    best = mid;
+                    high = mid - 1;
+                  } else {
+                    low = mid + 1;
+                  }
                 }
+                topParaIdx = Number(paraEls[best].dataset.paraIndex ?? '0');
               }
               const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
-              const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, vp.scrollTop / maxScroll)) : 0;
+              const ratio =
+                maxScroll > 0
+                  ? maxScroll - vp.scrollTop <= 2
+                    ? 1
+                    : Math.min(1, Math.max(0, vp.scrollTop / maxScroll))
+                  : 0;
               anchorParaRef.current = topParaIdx;
               setScrolledAnchor((prev) =>
                 prev.paraIndex === topParaIdx &&
-                Math.abs(prev.scrollRatio - ratio) < 0.01
+                Math.abs(prev.scrollRatio - ratio) < 0.005
                   ? prev
                   : { paraIndex: topParaIdx, scrollRatio: ratio }
               );
@@ -1170,19 +1437,21 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
           )}
 
           <div>
-            {visibleIndices.map((idx) => {
-              const meta = paragraphMetas[idx];
+            {visibleSlices.map((slice) => {
+              const meta = paragraphMetas[slice.paraIndex];
               if (!meta) return null;
               return (
                 <p
-                  key={meta.index}
+                  key={`${meta.index}-${slice.textStart}`}
                   data-para-index={meta.index}
                   data-para-start={meta.charStart}
+                  data-slice-start={slice.textStart}
+                  data-slice-end={slice.textEnd}
                   style={{
                     marginBottom: `${readerSettings.paragraphSpacing}em`,
                   }}
                 >
-                  {renderParagraphText(meta)}
+                  {renderParagraphText(meta, slice.textStart, slice.textEnd)}
                 </p>
               );
             })}
@@ -1225,7 +1494,22 @@ export const TxtReaderView = forwardRef<TxtReaderHandle, TxtReaderViewProps>(
           )}
         </div>
       </div>
+        </div>
+        {turnState && isPaginated && (
+          <div
+            key={turnState.seq}
+            aria-hidden="true"
+            className={`imthereader-page-crease ${
+              turnState.dir === 'next'
+                ? 'imthereader-page-crease-next'
+                : 'imthereader-page-crease-prev'
+            }`}
+          />
+        )}
+      </div>
     );
   }
+),
+  areReaderPropsEqual
 );
 TxtReaderView.displayName = 'TxtReaderView';

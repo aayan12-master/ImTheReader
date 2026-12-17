@@ -5,6 +5,14 @@ import { useTheme } from '../context/ThemeContext';
 import { useRouter } from '../context/RouterContext';
 import { formatDurationMinutes, getLocalDateKey } from '../utils/format';
 
+const STATS_DAY_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+});
+const STATS_MONTH_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+});
+
 export const StatsPage: React.FC = () => {
   const { books, sessions, logManualSession } = useLibrary();
   const { settings, updateGoals } = useTheme();
@@ -51,10 +59,7 @@ export const StatsPage: React.FC = () => {
       const key = getLocalDateKey(d);
       days.push({
         dateKey: key,
-        shortLabel: new Intl.DateTimeFormat(undefined, {
-          month: 'short',
-          day: 'numeric',
-        }).format(d),
+        shortLabel: STATS_DAY_FORMATTER.format(d),
         dayNumber: String(d.getDate()),
         minutes: Math.round(minutesByDate.get(key) ?? 0),
       });
@@ -87,9 +92,7 @@ export const StatsPage: React.FC = () => {
       )}`;
       months.push({
         monthKey: key,
-        label: new Intl.DateTimeFormat(undefined, {
-          month: 'short',
-        }).format(d),
+        label: STATS_MONTH_FORMATTER.format(d),
         minutes: Math.round(minutesByMonth.get(key) ?? 0),
       });
     }

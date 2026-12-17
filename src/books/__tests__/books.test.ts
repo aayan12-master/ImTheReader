@@ -38,6 +38,21 @@ import {
   reconstructPdfPageParagraphs,
   splitIntoSentences,
 } from '../description';
+import {
+  computePdfProgressPercentage,
+  computeTxtProgressPercentage,
+  partitionParagraphHighlights,
+} from '../progress';
+import {
+  applyBookProgressUpdate,
+  applyReadingSessionIncrement,
+  createVisibleReadingStopwatch,
+  enqueueSerialized,
+} from '../stateHelpers';
+import {
+  areReaderPropsEqual,
+  createSwipeTracker,
+} from '../../utils/readerGestures';
 
 describe('TXT Parser & Search', () => {
   it('detects chapters and splits paragraphs cleanly', () => {
@@ -752,5 +767,272 @@ describe('Automatic Book Description Extraction', () => {
       buildConciseDescription(['Page 1', 'Copyright © 2025. All rights reserved.', '12', 'Index'])
     ).toBe('');
     expect(buildConciseDescription(['   ', '### /// @@@'])).toBe('');
+  });
+});
+
+describe('HTML Entity Decoding in Descriptions', () => {
+  it('decodes named, numeric, and double-escaped entities into clean plain text', () => {
+    const raw =
+      '&lt;p&gt;Caf&eacute; chronologies &amp;amp; tidal atlases &mdash; &copy; 1924&#39;s archivist&#x2026;&lt;/p&gt;';
+    expect(cleanDescriptionText(raw)).toBe(
+      'Café chronologies & tidal atlases — © 1924\'s archivist…'
+    );
+  });
+});
+
+describe('Data Integrity & State Helpers', () => {
+  it('serializes concurrent async IndexedDB write tasks strictly in call order', async () => {
+    const queueRef = { current: Promise.resolve() as Promise<unknown> };
+    const writtenOrder: number[] = [];
+
+    // First write intentionally delays longer than second write; queue must still enforce FIFO
+    const p1 = enqueueSerialized(queueRef, async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      writtenOrder.push(1);
+    });
+    const p2 = enqueueSerialized(queueRef, async () => {
+      writtenOrder.push(2);
+    });
+
+    await Promise.all([p1, p2]);
+    expect(writtenOrder).toEqual([1, 2]);
+  });
+
+  it('computes atomic book progress & reading session accumulation cleanly', () => {
+    const initialBook: BookRecord = {
+      id: 'book-atomic-1',
+      title: 'Atomic Progress',
+      author: 'Author',
+      description: '',
+      categories: ['Imported', 'TXT'],
+      format: 'txt',
+      fileSize: 100,
+      status: 'want_to_read',
+      isFavorite: false,
+      personalNotes: '',
+      addedAt: 1000,
+      progress: { percentage: 0, label: 'Not started' },
+      readingSeconds: 0,
+    };
+
+    const progressed = applyBookProgressUpdate(
+      initialBook,
+      { percentage: 42, chapterIndex: 1, page: 3, totalPages: 6 },
+      2000
+    );
+    expect(progressed.status).toBe('currently_reading');
+    expect(progressed.progress.percentage).toBe(42);
+    expect(progressed.lastOpenedAt).toBe(2000);
+
+    const completed = applyBookProgressUpdate(
+      progressed,
+      { percentage: 99, chapterIndex: 5, page: 6, totalPages: 6 },
+      3000
+    );
+    expect(completed.status).toBe('completed');
+    expect(completed.completedAt).toBe(3000);
+
+    const ses1 = applyReadingSessionIncrement({
+      sessions: [],
+      bookId: 'book-atomic-1',
+      deltaSeconds: 15,
+      dateKey: '2026-12-17',
+      now: 15_000,
+    });
+    expect(ses1.targetSession.seconds).toBe(15);
+
+    const ses2 = applyReadingSessionIncrement({
+      sessions: ses1.nextSessions,
+      bookId: 'book-atomic-1',
+      deltaSeconds: 12,
+      dateKey: '2026-12-17',
+      now: 30_000,
+    });
+    expect(ses2.targetSession.seconds).toBe(27);
+    expect(ses2.nextSessions).toHaveLength(1);
+  });
+
+  it('excludes hidden-tab intervals from visible active reading time', () => {
+    const sw = createVisibleReadingStopwatch(true, 0);
+    // Visible for 10s
+    sw.setVisible(false, 10_000);
+    // Hidden for 60s (must be completely excluded)
+    sw.setVisible(true, 70_000);
+    // Visible for another 8s -> total visible = 18s
+    expect(sw.consumeChunkSeconds(15, 78_000)).toBe(18);
+    expect(sw.consumeChunkSeconds(15, 79_000)).toBe(0);
+    // Visible 4s more -> remainder >= 3s flushes 5s (4s + 1s carryover)
+    expect(sw.consumeRemainingSeconds(3, 83_000)).toBe(5);
+  });
+});
+
+describe('Format Progress & Overlapping Highlights', () => {
+  it('never marks a 1-page PDF completed immediately on open while tracking zoom scroll', () => {
+    // Unscrollable 1-page PDF opens at 50%, not 100%
+    expect(
+      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 0, scrollRatio: 0 })
+    ).toBe(50);
+
+    // Zoomed scrollable 1-page PDF progresses along vertical scroll and completes near bottom
+    expect(
+      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 400, scrollRatio: 0 })
+    ).toBe(10);
+    expect(
+      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 400, scrollRatio: 0.5 })
+    ).toBe(53);
+    expect(
+      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 400, scrollRatio: 0.92 })
+    ).toBe(100);
+
+    // Multi-page PDF scales across total pages
+    expect(computePdfProgressPercentage({ page: 1, numPages: 4 })).toBe(25);
+    expect(computePdfProgressPercentage({ page: 4, numPages: 4 })).toBe(100);
+  });
+
+  it('computes TXT progress cleanly for single-chapter and scrolled modes', () => {
+    expect(
+      computeTxtProgressPercentage({
+        chapterIndex: 0,
+        totalChapters: 1,
+        pageIndex: 0,
+        totalPagesInChapter: 1,
+        flow: 'scrolled',
+        scrollRatio: 0,
+      })
+    ).toBe(1);
+
+    expect(
+      computeTxtProgressPercentage({
+        chapterIndex: 0,
+        totalChapters: 1,
+        pageIndex: 0,
+        totalPagesInChapter: 1,
+        flow: 'scrolled',
+        scrollRatio: 0.54,
+      })
+    ).toBe(54);
+
+    expect(
+      computeTxtProgressPercentage({
+        chapterIndex: 0,
+        totalChapters: 1,
+        pageIndex: 0,
+        totalPagesInChapter: 1,
+        flow: 'scrolled',
+        scrollRatio: 1,
+      })
+    ).toBe(100);
+  });
+
+  it('partitions overlapping and nested TXT highlights cleanly without losing either highlight', () => {
+    const segs = partitionParagraphHighlights(
+      [
+        { id: 'outer', startOffset: 10, endOffset: 40, createdAt: 100 },
+        { id: 'inner', startOffset: 18, endOffset: 28, createdAt: 200 },
+      ],
+      10,
+      0,
+      30
+    );
+
+    expect(segs).toEqual([
+      {
+        start: 0,
+        end: 8,
+        covering: [expect.objectContaining({ id: 'outer' })],
+      },
+      {
+        start: 8,
+        end: 18,
+        covering: [
+          expect.objectContaining({ id: 'outer' }),
+          expect.objectContaining({ id: 'inner' }),
+        ],
+      },
+      {
+        start: 18,
+        end: 30,
+        covering: [expect.objectContaining({ id: 'outer' })],
+      },
+    ]);
+  });
+});
+
+describe('Swipe Navigation & Reader Memoization Helpers', () => {
+  it('detects horizontal touch swipes cleanly and ignores vertical scrolls or active text selections', () => {
+    const tracker = createSwipeTracker();
+
+    // Left swipe -> next page
+    tracker.recordStart(280, 300, 'touch', null, null, 1000);
+    expect(tracker.consumeSwipe(180, 308, null, true, 1220)).toBe('next');
+
+    // Right swipe -> prev page
+    tracker.recordStart(120, 300, 'touch', null, null, 2000);
+    expect(tracker.consumeSwipe(220, 295, null, true, 2240)).toBe('prev');
+
+    // Mouse drag is NOT treated as touch swipe
+    tracker.recordStart(280, 300, 'mouse', null, null, 3000);
+    expect(tracker.consumeSwipe(160, 300, null, true, 3200)).toBeNull();
+
+    // Vertical scroll gesture is ignored
+    tracker.recordStart(200, 400, 'touch', null, null, 4000);
+    expect(tracker.consumeSwipe(160, 260, null, true, 4200)).toBeNull();
+
+    // Active non-collapsed text selection cancels swipe
+    const activeSelection = {
+      isCollapsed: false,
+      toString: () => 'Selected phrase',
+    } as unknown as Selection;
+    tracker.recordStart(260, 300, 'touch', null, activeSelection, 5000);
+    expect(
+      tracker.consumeSwipe(140, 300, activeSelection, true, 5200)
+    ).toBeNull();
+
+    // Disabled (e.g. scrolled mode) ignores horizontal swipe
+    tracker.recordStart(260, 300, 'touch', null, null, 6000);
+    expect(tracker.consumeSwipe(140, 300, null, false, 6200)).toBeNull();
+  });
+
+  it('skips reader re-renders when only volatile BookRecord progress/time metadata changes', () => {
+    const baseBook: BookRecord = {
+      id: 'book-memo-1',
+      title: 'Memoized Monograph',
+      author: 'Author',
+      description: '',
+      categories: ['Imported', 'TXT'],
+      format: 'txt',
+      fileSize: 512,
+      status: 'currently_reading',
+      isFavorite: false,
+      personalNotes: '',
+      addedAt: 1000,
+      progress: { percentage: 10 },
+      readingSeconds: 15,
+    };
+    const sameRefSettings = DEFAULT_APP_SETTINGS.reader;
+    const sameRefTokens = READING_THEMES.paper;
+    const sameHighlights: Highlight[] = [];
+
+    const prevProps = {
+      bookRecord: baseBook,
+      readerSettings: sameRefSettings,
+      tokens: sameRefTokens,
+      highlights: sameHighlights,
+    };
+    const nextWithUpdatedTime = {
+      ...prevProps,
+      bookRecord: {
+        ...baseBook,
+        readingSeconds: 30,
+        progress: { percentage: 45 },
+      },
+    };
+    expect(areReaderPropsEqual(prevProps, nextWithUpdatedTime)).toBe(true);
+
+    const nextWithThemeChange = {
+      ...prevProps,
+      tokens: READING_THEMES.sepia,
+    };
+    expect(areReaderPropsEqual(prevProps, nextWithThemeChange)).toBe(false);
   });
 });

@@ -15,7 +15,88 @@ const NAMED_ENTITIES: Record<string, string> = {
   mdash: '—',
   ndash: '–',
   hellip: '…',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  deg: '°',
+  sect: '§',
+  para: '¶',
+  middot: '·',
+  bull: '•',
+  laquo: '«',
+  raquo: '»',
+  lsaquo: '‹',
+  rsaquo: '›',
+  sbquo: '‚',
+  bdquo: '„',
+  prime: '′',
+  Prime: '″',
+  times: '×',
+  divide: '÷',
+  plusmn: '±',
+  eacute: 'é',
+  egrave: 'è',
+  ecirc: 'ê',
+  euml: 'ë',
+  aacute: 'á',
+  agrave: 'à',
+  acirc: 'â',
+  auml: 'ä',
+  aring: 'å',
+  aelig: 'æ',
+  ccedil: 'ç',
+  iacute: 'í',
+  igrave: 'ì',
+  icirc: 'î',
+  iuml: 'ï',
+  ntilde: 'ñ',
+  oacute: 'ó',
+  ograve: 'ò',
+  ocirc: 'ô',
+  ouml: 'ö',
+  oslash: 'ø',
+  uacute: 'ú',
+  ugrave: 'ù',
+  ucirc: 'û',
+  uuml: 'ü',
+  shy: '',
 };
+
+let entityTextarea: HTMLTextAreaElement | null = null;
+
+function decodeHtmlEntities(input: string): string {
+  if (!input || !input.includes('&')) return input;
+
+  let out = input.replace(/&#(x?[0-9a-f]+);/gi, (full, code: string) => {
+    const val = code.toLowerCase().startsWith('x')
+      ? parseInt(code.slice(1), 16)
+      : parseInt(code, 10);
+    if (!Number.isFinite(val) || val < 32 || val > 0x10ffff) return ' ';
+    try {
+      return String.fromCodePoint(val);
+    } catch {
+      return full;
+    }
+  });
+
+  out = out.replace(/&([a-z][a-z0-9]{1,31});/gi, (full, name: string) => {
+    const key = name.toLowerCase();
+    if (key in NAMED_ENTITIES) return NAMED_ENTITIES[key];
+    if (typeof document !== 'undefined') {
+      try {
+        entityTextarea = entityTextarea ?? document.createElement('textarea');
+        entityTextarea.innerHTML = full;
+        const decoded = entityTextarea.value;
+        if (decoded && decoded !== full) return decoded;
+      } catch {
+        // Fallback to raw entity token if DOM decoding fails
+      }
+    }
+    return full;
+  });
+
+  return out;
+}
 
 const BOILERPLATE_PATTERN =
   /\b(?:copyright\s*©?|all rights reserved|isbn[\s:-]*[\d-x]{9,}|issn[\s:-]*[\d-x]{7,}|doi:\s*\S+|library of congress|cataloging-in-publication|printed in (?:the )?(?:united states|u\.s\.a\.|u\.k\.|united kingdom|china|india|canada)|first (?:american |british )?(?:edition|published|printing)|reproduced,? stored in a retrieval|no part of this (?:book|publication)|creative commons|permission of the publisher|cover (?:design|illustration) by)\b|©\s*\d{4}/i;
@@ -70,29 +151,17 @@ function countLetters(text: string): number {
 
 export function cleanDescriptionText(raw: string): string {
   if (!raw) return '';
-  let text = raw
+
+  // Decode outer HTML/XML escaping first in case metadata wraps tags as &lt;p&gt;...
+  let text = decodeHtmlEntities(raw)
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
     .replace(/<(?:br\s*\/?|\/(?:p|div|li|blockquote|dd|h[1-6]|tr))>/gi, '\n')
     .replace(/<[^>]+>/g, ' ');
 
-  text = text.replace(/&#(x?[0-9a-f]+);/gi, (full, code: string) => {
-    const val = code.toLowerCase().startsWith('x')
-      ? parseInt(code.slice(1), 16)
-      : parseInt(code, 10);
-    if (!Number.isFinite(val) || val < 32 || val > 0x10ffff) return ' ';
-    try {
-      return String.fromCodePoint(val);
-    } catch {
-      return full;
-    }
-  });
-
-  text = text.replace(/&([a-z]+);/gi, (full, name: string) => {
-    const key = name.toLowerCase();
-    return NAMED_ENTITIES[key] ?? full;
-  });
+  // Second decode catches double-encoded entities revealed after tag stripping
+  text = decodeHtmlEntities(text);
 
   return text
     .replace(/\u00a0/g, ' ')

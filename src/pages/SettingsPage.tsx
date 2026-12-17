@@ -691,6 +691,24 @@ export const SettingsPage: React.FC = () => {
               className="h-4 w-4 accent-[#C4867B]"
             />
           </label>
+
+          <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
+            <div>
+              <p className="font-medium">Larger touch targets</p>
+              <p className="text-xs text-[var(--site-muted)]">
+                Expand interactive controls and buttons to at least 44px for easier tapping
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              data-testid="larger-touch-targets-toggle"
+              checked={settings.accessibility.largerTouchTargets}
+              onChange={(e) =>
+                updateAccessibility({ largerTouchTargets: e.target.checked })
+              }
+              className="h-4 w-4 accent-[#C4867B]"
+            />
+          </label>
         </div>
       </section>
 

@@ -457,16 +457,37 @@ export async function buildBackupPayload(params: {
   const backfilledChecksums: Array<{ bookId: string; sha256: string }> = [];
   const bookEntries: BackupBookEntry[] = [];
 
+  const bookmarksByBook = new Map<string, Bookmark[]>();
+  for (const bm of bookmarks) {
+    const arr = bookmarksByBook.get(bm.bookId);
+    if (arr) arr.push(bm);
+    else bookmarksByBook.set(bm.bookId, [bm]);
+  }
+  const highlightsByBook = new Map<string, Highlight[]>();
+  for (const hl of highlights) {
+    const arr = highlightsByBook.get(hl.bookId);
+    if (arr) arr.push(hl);
+    else highlightsByBook.set(hl.bookId, [hl]);
+  }
+  const sessionsByBook = new Map<string, ReadingSession[]>();
+  for (const s of sessions) {
+    if (s.seconds <= 0) continue;
+    const arr = sessionsByBook.get(s.bookId);
+    if (arr) arr.push(s);
+    else sessionsByBook.set(s.bookId, [s]);
+  }
+
   for (const book of books) {
-    const buffer = await getFileBuffer(book.id);
-    let sha256: string | undefined;
-    if (buffer) {
-      sha256 = await computeSha256Hex(buffer);
-      if (book.contentSha256 !== sha256) {
+    let sha256: string | undefined = isValidSha256Hex(book.contentSha256)
+      ? book.contentSha256.toLowerCase()
+      : undefined;
+
+    if (!sha256) {
+      const buffer = await getFileBuffer(book.id);
+      if (buffer) {
+        sha256 = await computeSha256Hex(buffer);
         backfilledChecksums.push({ bookId: book.id, sha256 });
       }
-    } else if (isValidSha256Hex(book.contentSha256)) {
-      sha256 = book.contentSha256.toLowerCase();
     }
 
     if (!sha256) {
@@ -475,18 +496,17 @@ export async function buildBackupPayload(params: {
       );
     }
 
-    const bookBookmarks: BackupBookmarkEntry[] = bookmarks
-      .filter((bm) => bm.bookId === book.id)
-      .map((bm) => ({
-        id: bm.id,
-        title: bm.title,
-        location: sanitizeBookLocation(bm.location),
-        createdAt: toIsoTimestamp(bm.createdAt) ?? new Date().toISOString(),
-      }));
+    const bookBookmarks: BackupBookmarkEntry[] = (
+      bookmarksByBook.get(book.id) ?? []
+    ).map((bm) => ({
+      id: bm.id,
+      title: bm.title,
+      location: sanitizeBookLocation(bm.location),
+      createdAt: toIsoTimestamp(bm.createdAt) ?? new Date().toISOString(),
+    }));
 
     const bookHighlights: BackupHighlightEntry[] = [];
-    for (const hl of highlights) {
-      if (hl.bookId !== book.id) continue;
+    for (const hl of highlightsByBook.get(book.id) ?? []) {
       const anchor = serializeHighlightAnchor(hl);
       if (!anchor) continue;
       bookHighlights.push({
@@ -504,16 +524,16 @@ export async function buildBackupPayload(params: {
       });
     }
 
-    const bookSessions: BackupSessionEntry[] = sessions
-      .filter((s) => s.bookId === book.id && s.seconds > 0)
-      .map((s) => ({
-        id: s.id,
-        dateKey: s.dateKey,
-        seconds: Math.round(s.seconds),
-        startedAt: toIsoTimestamp(s.startedAt) ?? new Date().toISOString(),
-        endedAt: toIsoTimestamp(s.endedAt) ?? new Date().toISOString(),
-        ...(s.isManual ? { isManual: true } : {}),
-      }));
+    const bookSessions: BackupSessionEntry[] = (
+      sessionsByBook.get(book.id) ?? []
+    ).map((s) => ({
+      id: s.id,
+      dateKey: s.dateKey,
+      seconds: Math.round(s.seconds),
+      startedAt: toIsoTimestamp(s.startedAt) ?? new Date().toISOString(),
+      endedAt: toIsoTimestamp(s.endedAt) ?? new Date().toISOString(),
+      ...(s.isManual ? { isManual: true } : {}),
+    }));
 
     const entry: BackupBookEntry = {
       identity: {

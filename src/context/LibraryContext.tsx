@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -48,9 +49,15 @@ import {
   type ProgressConflictChoice,
 } from '../books/backup';
 import { getLocalDateKey } from '../utils/format';
+import {
+  applyBookProgressUpdate,
+  applyReadingSessionIncrement,
+  enqueueSerialized,
+} from '../books/stateHelpers';
 
 interface ImportResultSummary {
   added: BookRecord[];
+  duplicates: BookRecord[];
   errors: string[];
 }
 
@@ -119,6 +126,8 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
   const bookmarksRef = useRef<Bookmark[]>([]);
   const sessionsRef = useRef<ReadingSession[]>([]);
   const bookmarkQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const bookWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const sessionWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const loadAllFromDb = useCallback(async () => {
     const [b, bm, hl, ses] = await Promise.all([
@@ -161,12 +170,21 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
     ): Promise<ImportResultSummary> => {
       const fileArray = Array.from(files);
       const added: BookRecord[] = [];
+      const duplicates: BookRecord[] = [];
       const errors: string[] = [];
+      const knownBooks = [...booksRef.current];
 
       for (const file of fileArray) {
         try {
-          const record = await importBookFile(file, onProgress);
-          added.push(record);
+          const result = await importBookFile(file, onProgress, { knownBooks });
+          if (result.status === 'duplicate') {
+            if (!duplicates.some((d) => d.id === result.book.id)) {
+              duplicates.push(result.book);
+            }
+          } else {
+            added.push(result.book);
+            knownBooks.unshift(result.book);
+          }
         } catch (err) {
           errors.push(
             err instanceof Error ? err.message : `Failed to import ${file.name}`
@@ -180,7 +198,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
         setBooks(nextBooks);
       }
 
-      return { added, errors };
+      return { added, duplicates, errors };
     },
     []
   );
@@ -194,9 +212,12 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
         return updated;
       });
       if (!updated) return;
+      const recordToPersist = updated;
       booksRef.current = next;
       setBooks(next);
-      await updateBookRecord(updated);
+      await enqueueSerialized(bookWriteQueueRef, () =>
+        updateBookRecord(recordToPersist)
+      );
     },
     []
   );
@@ -215,29 +236,9 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const updateProgress = useCallback(
     async (bookId: string, location: BookLocation) => {
-      await mutateBook(bookId, (book) => {
-        const pct = Math.max(0, Math.min(100, Math.round(location.percentage)));
-        let nextStatus = book.status;
-        let completedAt = book.completedAt;
-
-        if (pct >= 99 && book.status !== 'completed') {
-          nextStatus = 'completed';
-          completedAt = Date.now();
-        } else if (pct > 0 && book.status === 'want_to_read') {
-          nextStatus = 'currently_reading';
-        }
-
-        return {
-          ...book,
-          status: nextStatus,
-          completedAt,
-          lastOpenedAt: Date.now(),
-          progress: {
-            ...location,
-            percentage: pct,
-          },
-        };
-      });
+      await mutateBook(bookId, (book) =>
+        applyBookProgressUpdate(book, location)
+      );
     },
     [mutateBook]
   );
@@ -358,43 +359,32 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const recordReadingTime = useCallback(
     async (bookId: string, deltaSeconds: number) => {
-      if (deltaSeconds <= 0) return;
+      if (!Number.isFinite(deltaSeconds) || deltaSeconds <= 0) return;
+      const roundedDelta = Math.round(deltaSeconds);
+      if (roundedDelta <= 0) return;
+
       const dateKey = getLocalDateKey();
       const now = Date.now();
-      const sessionId = `ses-${bookId}-${dateKey}`;
-
-      const existing = sessionsRef.current.find((s) => s.id === sessionId);
-      let targetSession: ReadingSession;
-      let nextSessions: ReadingSession[];
-      if (existing) {
-        targetSession = {
-          ...existing,
-          seconds: existing.seconds + deltaSeconds,
-          endedAt: now,
-        };
-        nextSessions = sessionsRef.current.map((s) =>
-          s.id === sessionId ? targetSession : s
-        );
-      } else {
-        targetSession = {
-          id: sessionId,
-          bookId,
-          dateKey,
-          seconds: deltaSeconds,
-          startedAt: now - deltaSeconds * 1000,
-          endedAt: now,
-        };
-        nextSessions = [targetSession, ...sessionsRef.current];
-      }
+      const { targetSession, nextSessions } = applyReadingSessionIncrement({
+        sessions: sessionsRef.current,
+        bookId,
+        deltaSeconds: roundedDelta,
+        dateKey,
+        now,
+      });
 
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
-      await saveSession(targetSession);
 
-      await mutateBook(bookId, (book) => ({
-        ...book,
-        readingSeconds: (book.readingSeconds ?? 0) + deltaSeconds,
-      }));
+      await Promise.all([
+        enqueueSerialized(sessionWriteQueueRef, () =>
+          saveSession(targetSession)
+        ),
+        mutateBook(bookId, (book) => ({
+          ...book,
+          readingSeconds: (book.readingSeconds ?? 0) + roundedDelta,
+        })),
+      ]);
     },
     [mutateBook]
   );
@@ -412,14 +402,17 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
         endedAt: now,
         isManual: true,
       };
-      await saveSession(session);
       const nextSessions = [session, ...sessionsRef.current];
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
-      await mutateBook(bookId, (book) => ({
-        ...book,
-        readingSeconds: (book.readingSeconds ?? 0) + seconds,
-      }));
+
+      await Promise.all([
+        enqueueSerialized(sessionWriteQueueRef, () => saveSession(session)),
+        mutateBook(bookId, (book) => ({
+          ...book,
+          readingSeconds: (book.readingSeconds ?? 0) + seconds,
+        })),
+      ]);
     },
     [mutateBook]
   );
@@ -584,37 +577,67 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
     setSessions([]);
   }, []);
 
+  const contextValue = useMemo<LibraryContextValue>(
+    () => ({
+      books,
+      bookmarks,
+      highlights,
+      sessions,
+      isLoading,
+      error,
+      refreshLibrary,
+      importFiles,
+      markBookOpened,
+      updateProgress,
+      cacheEpubLocations,
+      setBookStatus,
+      toggleFavorite,
+      updateBookNotes,
+      removeBook,
+      addBookmark,
+      removeBookmark,
+      addHighlight,
+      updateHighlight,
+      removeHighlight,
+      recordReadingTime,
+      logManualSession,
+      exportBackup,
+      previewBackupImport,
+      applyBackupRestore,
+      clearLibrary,
+    }),
+    [
+      books,
+      bookmarks,
+      highlights,
+      sessions,
+      isLoading,
+      error,
+      refreshLibrary,
+      importFiles,
+      markBookOpened,
+      updateProgress,
+      cacheEpubLocations,
+      setBookStatus,
+      toggleFavorite,
+      updateBookNotes,
+      removeBook,
+      addBookmark,
+      removeBookmark,
+      addHighlight,
+      updateHighlight,
+      removeHighlight,
+      recordReadingTime,
+      logManualSession,
+      exportBackup,
+      previewBackupImport,
+      applyBackupRestore,
+      clearLibrary,
+    ]
+  );
+
   return (
-    <LibraryContext.Provider
-      value={{
-        books,
-        bookmarks,
-        highlights,
-        sessions,
-        isLoading,
-        error,
-        refreshLibrary,
-        importFiles,
-        markBookOpened,
-        updateProgress,
-        cacheEpubLocations,
-        setBookStatus,
-        toggleFavorite,
-        updateBookNotes,
-        removeBook,
-        addBookmark,
-        removeBookmark,
-        addHighlight,
-        updateHighlight,
-        removeHighlight,
-        recordReadingTime,
-        logManualSession,
-        exportBackup,
-        previewBackupImport,
-        applyBackupRestore,
-        clearLibrary,
-      }}
-    >
+    <LibraryContext.Provider value={contextValue}>
       {children}
     </LibraryContext.Provider>
   );

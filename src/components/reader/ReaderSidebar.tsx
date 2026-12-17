@@ -35,6 +35,8 @@ interface ReaderSidebarProps {
   onSelectHighlight: (highlight: Highlight) => void;
   onDeleteHighlight: (id: string) => void;
   bookNotes: string;
+  notesDraft?: string;
+  onNotesDraftChange?: (notes: string) => void;
   onSaveBookNotes: (notes: string) => void;
   onSearch: (query: string) => Promise<SearchMatch[]>;
   onSelectSearchMatch: (match: SearchMatch) => void;
@@ -59,6 +61,8 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
   onSelectHighlight,
   onDeleteHighlight,
   bookNotes,
+  notesDraft: controlledNotesDraft,
+  onNotesDraftChange,
   onSaveBookNotes,
   onSearch,
   onSelectSearchMatch,
@@ -71,12 +75,23 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<SearchMatch[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
-  const [notesDraft, setNotesDraft] = useState(bookNotes);
+  const [internalNotesDraft, setInternalNotesDraft] = useState(bookNotes);
   const [notesSaved, setNotesSaved] = useState(false);
 
+  const notesDraft = controlledNotesDraft ?? internalNotesDraft;
+  const setNotesDraft = (next: string) => {
+    if (onNotesDraftChange) {
+      onNotesDraftChange(next);
+    } else {
+      setInternalNotesDraft(next);
+    }
+  };
+
   React.useEffect(() => {
-    setNotesDraft(bookNotes);
-  }, [bookNotes]);
+    if (!onNotesDraftChange) {
+      setInternalNotesDraft(bookNotes);
+    }
+  }, [bookNotes, onNotesDraftChange]);
 
   React.useEffect(() => {
     const prefersReducedMotion =
@@ -271,9 +286,11 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                   <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
                     Book Reflections
                   </span>
-                  {notesSaved && (
+                  {notesSaved && notesDraft === bookNotes ? (
                     <span className="text-[11px] opacity-75">Saved</span>
-                  )}
+                  ) : notesDraft !== bookNotes ? (
+                    <span className="text-[11px] opacity-75">Unsaved draft</span>
+                  ) : null}
                 </div>
                 <textarea
                   value={notesDraft}

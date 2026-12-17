@@ -33,6 +33,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [isImporting, setIsImporting] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [addedBooks, setAddedBooks] = useState<BookRecord[]>([]);
+  const [duplicateBooks, setDuplicateBooks] = useState<BookRecord[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
 
   const handleFiles = useCallback(
@@ -42,9 +43,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       setIsImporting(true);
       setErrors([]);
       setAddedBooks([]);
+      setDuplicateBooks([]);
 
       const result = await importFiles(list, (p) => setProgress(p));
       setAddedBooks(result.added);
+      setDuplicateBooks(result.duplicates);
       setErrors(result.errors);
       setIsImporting(false);
       setProgress(null);
@@ -53,7 +56,15 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   );
 
   React.useEffect(() => {
-    if (open && initialFiles && initialFiles.length > 0) {
+    if (!open) {
+      setIsDragging(false);
+      setProgress(null);
+      setAddedBooks([]);
+      setDuplicateBooks([]);
+      setErrors([]);
+      return;
+    }
+    if (initialFiles && initialFiles.length > 0) {
       void handleFiles(initialFiles);
     }
   }, [open, initialFiles, handleFiles]);
@@ -226,6 +237,55 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     className="shrink-0 rounded-lg bg-[var(--site-ink)] px-3 py-1.5 text-xs font-medium text-[var(--site-surface)] hover:opacity-90 transition-opacity"
                   >
                     Read now
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {duplicateBooks.length > 0 && (
+          <div
+            role="status"
+            data-testid="duplicate-import-notice"
+            className="mt-4 space-y-2.5"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+              <AlertCircle className="h-4 w-4" />
+              <span>
+                {duplicateBooks.length === 1
+                  ? 'Already in your library — existing data preserved'
+                  : `${duplicateBooks.length} files already in your library — existing data preserved`}
+              </span>
+            </div>
+
+            <div className="max-h-40 space-y-2 overflow-y-auto calm-scroll">
+              {duplicateBooks.map((book) => (
+                <div
+                  key={book.id}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <FileText className="h-4 w-4 shrink-0 text-[var(--site-terracotta-strong)]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium">
+                        {book.title}
+                      </p>
+                      <p className="truncate text-xs text-[var(--site-muted)]">
+                        {book.author} · {book.format.toUpperCase()} ·{' '}
+                        {book.progress.percentage}% read
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      navigate({ name: 'reader', bookId: book.id });
+                    }}
+                    className="shrink-0 rounded-lg border border-[var(--site-border-strong)] bg-[var(--site-surface)] px-3 py-1.5 text-xs font-medium text-[var(--site-ink)] hover:bg-[var(--site-hover)] transition-colors"
+                  >
+                    Open book
                   </button>
                 </div>
               ))}

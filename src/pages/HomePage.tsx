@@ -20,6 +20,12 @@ interface HomePageProps {
   onOpenImport: () => void;
 }
 
+const HOME_HEADER_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  weekday: 'long',
+  month: 'long',
+  day: 'numeric',
+});
+
 export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
   const { books, highlights, sessions, isLoading } = useLibrary();
   const { settings, readingThemeTokens } = useTheme();
@@ -85,6 +91,18 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
     [books]
   );
 
+  const homeShelfBooks = useMemo(() => {
+    const seen = new Set<string>();
+    const combined = [];
+    for (const b of [...currentlyReading, ...recentlyOpened]) {
+      if (seen.has(b.id)) continue;
+      seen.add(b.id);
+      combined.push(b);
+      if (combined.length >= 3) break;
+    }
+    return combined;
+  }, [currentlyReading, recentlyOpened]);
+
   const todayMinutes = Math.round(todaySeconds / 60);
   const dailyGoal = Math.max(5, settings.goals.dailyMinutes);
   const goalPct = Math.min(100, Math.round((todayMinutes / dailyGoal) * 100));
@@ -104,11 +122,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
       <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4 border-b border-[var(--site-border)] pb-4 sm:pb-6">
         <div className="min-w-0 flex-1">
           <p className="text-[11px] sm:text-xs font-medium uppercase tracking-[0.16em] text-[var(--site-muted)]">
-            {new Intl.DateTimeFormat(undefined, {
-              weekday: 'long',
-              month: 'long',
-              day: 'numeric',
-            }).format(new Date())}
+            {HOME_HEADER_DATE_FORMATTER.format(new Date())}
           </p>
           <h1 className="mt-1 sm:mt-1.5 font-editorial text-2xl min-[375px]:text-3xl sm:text-4xl font-semibold tracking-tight break-words [overflow-wrap:anywhere]">
             {getTimeGreeting()}, {settings.readerName || 'Reader'}
@@ -371,13 +385,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 min-w-0">
-            {[...currentlyReading, ...recentlyOpened]
-              .filter(
-                (book, idx, arr) =>
-                  arr.findIndex((x) => x.id === book.id) === idx
-              )
-              .slice(0, 3)
-              .map((book) => (
+            {homeShelfBooks.map((book) => (
                 <div
                   key={book.id}
                   onClick={() => navigate({ name: 'book', bookId: book.id })}

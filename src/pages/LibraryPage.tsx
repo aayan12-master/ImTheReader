@@ -47,10 +47,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
     return ['all', ...Array.from(set).sort()];
   }, [books]);
 
+  const searchableBooks = useMemo(
+    () =>
+      books.map((b) => ({
+        book: b,
+        haystack: `${b.title} ${b.author} ${b.categories.join(' ')} ${b.description}`.toLowerCase(),
+      })),
+    [books]
+  );
+
   const filteredBooks = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return books
-      .filter((b) => {
+    return searchableBooks
+      .filter(({ book: b, haystack }) => {
         if (statusFilter === 'favorites' && !b.isFavorite) return false;
         if (
           statusFilter !== 'all' &&
@@ -65,13 +74,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
         if (formatFilter !== 'all' && b.format !== formatFilter) {
           return false;
         }
-        if (q) {
-          const hay =
-            `${b.title} ${b.author} ${b.categories.join(' ')} ${b.description}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
+        if (q && !haystack.includes(q)) return false;
         return true;
       })
+      .map(({ book }) => book)
       .sort((a, b) => {
         switch (sortBy) {
           case 'recent_opened':
@@ -88,7 +94,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
             return b.progress.percentage - a.progress.percentage;
         }
       });
-  }, [books, query, statusFilter, categoryFilter, formatFilter, sortBy]);
+  }, [searchableBooks, query, statusFilter, categoryFilter, formatFilter, sortBy]);
 
   const resetFilters = () => {
     setQuery('');

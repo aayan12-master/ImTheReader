@@ -1,0 +1,19 @@
+{
+  "name": "ImTheReader — Personal Digital Reading Room",
+  "short_name": "ImTheReader",
+  "description": "A calm, private, offline-first personal digital library and EPUB, PDF, and TXT reader.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F6EFE7",
+  "theme_color": "#F6EFE7",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

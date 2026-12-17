@@ -20,7 +20,7 @@ const SIZE_CLASSES: Record<NonNullable<BookCoverProps['size']>, string> = {
   xl: 'w-48 sm:w-56 md:w-64 aspect-[2/3] rounded-[10px]',
 };
 
-export const BookCover: React.FC<BookCoverProps> = ({
+export const BookCover: React.FC<BookCoverProps> = React.memo(({
   title,
   author,
   coverDataUrl,
@@ -70,4 +70,5 @@ export const BookCover: React.FC<BookCoverProps> = ({
       )}
     </div>
   );
-};
+});
+BookCover.displayName = 'BookCover';

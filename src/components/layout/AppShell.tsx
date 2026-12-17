@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -51,45 +51,48 @@ export const AppShell: React.FC<AppShellProps> = ({
     mainScrollRef.current?.scrollTo({ top: 0, behavior: 'auto' });
   }, [route]);
 
-  const navItems: NavItem[] = [
-    {
-      id: 'home',
-      label: 'Home',
-      shortLabel: 'Home',
-      icon: Home,
-      route: { name: 'home' },
-    },
-    {
-      id: 'library',
-      label: 'My Library',
-      shortLabel: 'Library',
-      icon: Library,
-      route: { name: 'library' },
-      badge: books.length > 0 ? books.length : undefined,
-    },
-    {
-      id: 'notes',
-      label: 'Notes & Highlights',
-      shortLabel: 'Notes',
-      icon: Highlighter,
-      route: { name: 'notes' },
-      badge: highlights.length > 0 ? highlights.length : undefined,
-    },
-    {
-      id: 'stats',
-      label: 'Reading Statistics',
-      shortLabel: 'Stats',
-      icon: BarChart3,
-      route: { name: 'stats' },
-    },
-    {
-      id: 'settings',
-      label: 'Settings',
-      shortLabel: 'Settings',
-      icon: Settings,
-      route: { name: 'settings' },
-    },
-  ];
+  const navItems: NavItem[] = useMemo(
+    () => [
+      {
+        id: 'home',
+        label: 'Home',
+        shortLabel: 'Home',
+        icon: Home,
+        route: { name: 'home' },
+      },
+      {
+        id: 'library',
+        label: 'My Library',
+        shortLabel: 'Library',
+        icon: Library,
+        route: { name: 'library' },
+        badge: books.length > 0 ? books.length : undefined,
+      },
+      {
+        id: 'notes',
+        label: 'Notes & Highlights',
+        shortLabel: 'Notes',
+        icon: Highlighter,
+        route: { name: 'notes' },
+        badge: highlights.length > 0 ? highlights.length : undefined,
+      },
+      {
+        id: 'stats',
+        label: 'Reading Statistics',
+        shortLabel: 'Stats',
+        icon: BarChart3,
+        route: { name: 'stats' },
+      },
+      {
+        id: 'settings',
+        label: 'Settings',
+        shortLabel: 'Settings',
+        icon: Settings,
+        route: { name: 'settings' },
+      },
+    ],
+    [books.length, highlights.length]
+  );
 
   const isNavActive = (item: NavItem) => {
     if (route.name === item.id) return true;
@@ -106,7 +109,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const handleDragOver = (e: React.DragEvent) => {
     if (e.dataTransfer.types.includes('Files')) {
       e.preventDefault();
-      setGlobalDragActive(true);
+      setGlobalDragActive((prev) => (prev ? prev : true));
     }
   };
 

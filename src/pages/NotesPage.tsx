@@ -48,27 +48,37 @@ export const NotesPage: React.FC = () => {
     [books]
   );
 
+  const sortedIndexedHighlights = useMemo(
+    () =>
+      [...highlights]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((hl) => {
+          const book = bookMap.get(hl.bookId);
+          return {
+            hl,
+            haystack: `${hl.quote} ${hl.note} ${hl.locationLabel} ${
+              book?.title ?? ''
+            } ${book?.author ?? ''}`.toLowerCase(),
+          };
+        }),
+    [highlights, bookMap]
+  );
+
   const filteredHighlights = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return [...highlights]
-      .filter((hl) => {
+    return sortedIndexedHighlights
+      .filter(({ hl, haystack }) => {
         if (selectedBookId !== 'all' && hl.bookId !== selectedBookId) {
           return false;
         }
         if (selectedColor !== 'all' && hl.color !== selectedColor) {
           return false;
         }
-        if (q) {
-          const book = bookMap.get(hl.bookId);
-          const hay = `${hl.quote} ${hl.note} ${hl.locationLabel} ${
-            book?.title ?? ''
-          } ${book?.author ?? ''}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
+        if (q && !haystack.includes(q)) return false;
         return true;
       })
-      .sort((a, b) => b.createdAt - a.createdAt);
-  }, [highlights, selectedBookId, selectedColor, query, bookMap]);
+      .map(({ hl }) => hl);
+  }, [sortedIndexedHighlights, selectedBookId, selectedColor, query]);
 
   const filteredBookNotes = useMemo(() => {
     const q = query.trim().toLowerCase();

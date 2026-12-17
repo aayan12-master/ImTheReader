@@ -1,29 +1,58 @@
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useState } from 'react';
 import { RouterProvider, useRouter } from './context/RouterContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { AppShell } from './components/layout/AppShell';
-import { ImportModal } from './components/layout/ImportModal';
 import { HomePage } from './pages/HomePage';
-import { LibraryPage } from './pages/LibraryPage';
-import { BookDetailsPage } from './pages/BookDetailsPage';
-import { NotesPage } from './pages/NotesPage';
-import { StatsPage } from './pages/StatsPage';
-import { SettingsPage } from './pages/SettingsPage';
 
 const ReaderPage = lazy(() =>
   import('./pages/ReaderPage').then((m) => ({ default: m.ReaderPage }))
+);
+const LibraryPage = lazy(() =>
+  import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage }))
+);
+const BookDetailsPage = lazy(() =>
+  import('./pages/BookDetailsPage').then((m) => ({ default: m.BookDetailsPage }))
+);
+const NotesPage = lazy(() =>
+  import('./pages/NotesPage').then((m) => ({ default: m.NotesPage }))
+);
+const StatsPage = lazy(() =>
+  import('./pages/StatsPage').then((m) => ({ default: m.StatsPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const ImportModal = lazy(() =>
+  import('./components/layout/ImportModal').then((m) => ({ default: m.ImportModal }))
+);
+
+const PageFallback: React.FC<{ label?: string }> = ({ label = 'Loading view…' }) => (
+  <div className="py-20 text-center text-xs uppercase tracking-widest text-[var(--site-muted)]">
+    {label}
+  </div>
 );
 
 const AppRouterView: React.FC = () => {
   const { route } = useRouter();
   const [importOpen, setImportOpen] = useState(false);
+  const [importMounted, setImportMounted] = useState(false);
   const [queuedFiles, setQueuedFiles] = useState<File[] | null>(null);
 
-  const handleOpenImport = (files?: File[]) => {
+  const handleOpenImport = useCallback((files?: File[]) => {
+    setImportMounted(true);
     setQueuedFiles(files ?? null);
     setImportOpen(true);
-  };
+  }, []);
+
+  const handleOpenImportDefault = useCallback(() => {
+    handleOpenImport();
+  }, [handleOpenImport]);
+
+  const handleCloseImport = useCallback(() => {
+    setImportOpen(false);
+    setQueuedFiles(null);
+  }, []);
 
   if (route.name === 'reader') {
     return (
@@ -42,7 +71,7 @@ const AppRouterView: React.FC = () => {
   let content: React.ReactNode;
   switch (route.name) {
     case 'home':
-      content = <HomePage onOpenImport={() => handleOpenImport()} />;
+      content = <HomePage onOpenImport={handleOpenImportDefault} />;
       break;
     case 'library':
       content = <LibraryPage onOpenImport={handleOpenImport} />;
@@ -63,15 +92,18 @@ const AppRouterView: React.FC = () => {
 
   return (
     <>
-      <AppShell onOpenImport={handleOpenImport}>{content}</AppShell>
-      <ImportModal
-        open={importOpen}
-        initialFiles={queuedFiles}
-        onClose={() => {
-          setImportOpen(false);
-          setQueuedFiles(null);
-        }}
-      />
+      <AppShell onOpenImport={handleOpenImport}>
+        <Suspense fallback={<PageFallback />}>{content}</Suspense>
+      </AppShell>
+      {importMounted && (
+        <Suspense fallback={null}>
+          <ImportModal
+            open={importOpen}
+            initialFiles={queuedFiles}
+            onClose={handleCloseImport}
+          />
+        </Suspense>
+      )}
     </>
   );
 };

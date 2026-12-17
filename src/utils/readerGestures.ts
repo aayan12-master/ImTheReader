@@ -208,3 +208,136 @@ export function isEventInsideHighlightToolbar(
   }
   return false;
 }
+
+export type PageTurnDirection = 'next' | 'prev';
+
+export function isReducedMotionActive(): boolean {
+  if (typeof document !== 'undefined') {
+    if (document.documentElement.dataset.reducedMotion === 'true') {
+      return true;
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export interface SwipeTracker {
+  recordStart: (
+    x: number,
+    y: number,
+    pointerType: string,
+    target: EventTarget | null,
+    selection: Selection | null,
+    nowMs?: number
+  ) => void;
+  consumeSwipe: (
+    x: number,
+    y: number,
+    selection: Selection | null,
+    enabled: boolean,
+    nowMs?: number
+  ) => PageTurnDirection | null;
+  reset: () => void;
+}
+
+const SWIPE_MIN_DISTANCE_PX = 52;
+const SWIPE_STRONG_DISTANCE_PX = 84;
+const SWIPE_MAX_DURATION_MS = 650;
+const SWIPE_HORIZONTAL_RATIO = 1.45;
+
+/**
+ * Tracks horizontal touch swipes for mobile/tablet page turns without interfering
+ * with vertical scrolling or text selection handles.
+ */
+export function createSwipeTracker(): SwipeTracker {
+  let active = false;
+  let startX = 0;
+  let startY = 0;
+  let startTime = 0;
+  let hadSelectionOnStart = false;
+
+  const reset = () => {
+    active = false;
+    hadSelectionOnStart = false;
+  };
+
+  return {
+    recordStart(x, y, pointerType, target, selection, nowMs = Date.now()) {
+      reset();
+      if (pointerType !== 'touch' && pointerType !== 'pen') return;
+      if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
+        hadSelectionOnStart = true;
+        return;
+      }
+      if (typeof Element !== 'undefined' && target instanceof Element) {
+        if (
+          target.closest(
+            'input, textarea, select, button, a, [role="dialog"], [data-reader-panel], [data-highlight-popover], .textLayer.selecting'
+          )
+        ) {
+          return;
+        }
+      }
+      active = true;
+      startX = x;
+      startY = y;
+      startTime = nowMs;
+    },
+    consumeSwipe(x, y, selection, enabled, nowMs = Date.now()) {
+      if (!active) return null;
+      const elapsed = nowMs - startTime;
+      const wasSelecting = hadSelectionOnStart;
+      reset();
+
+      if (!enabled || wasSelecting) return null;
+      if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
+        return null;
+      }
+
+      const dx = x - startX;
+      const dy = y - startY;
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      if (absX < SWIPE_MIN_DISTANCE_PX) return null;
+      if (absX < absY * SWIPE_HORIZONTAL_RATIO) return null;
+      if (elapsed > SWIPE_MAX_DURATION_MS && absX < SWIPE_STRONG_DISTANCE_PX) {
+        return null;
+      }
+
+      return dx < 0 ? 'next' : 'prev';
+    },
+    reset,
+  };
+}
+
+/**
+ * Shallow prop comparator for reader engine views that ignores transient updates
+ * to unrelated BookRecord fields (progress, readingSeconds, lastOpenedAt) while
+ * checking book identity/title and all remaining props by reference.
+ */
+export function areReaderPropsEqual<
+  P extends { bookRecord: { id: string; title: string } }
+>(prev: P, next: P): boolean {
+  if (
+    prev.bookRecord.id !== next.bookRecord.id ||
+    prev.bookRecord.title !== next.bookRecord.title
+  ) {
+    return false;
+  }
+  const prevKeys = Object.keys(prev) as Array<keyof P>;
+  const nextKeys = Object.keys(next) as Array<keyof P>;
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (const key of prevKeys) {
+    if (key === 'bookRecord') continue;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+}
+

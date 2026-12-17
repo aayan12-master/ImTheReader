@@ -111,11 +111,15 @@ export async function computeSha256Hex(
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (globalThis.crypto?.subtle) {
     try {
-      const digestInput = new Uint8Array(bytes.byteLength);
-      digestInput.set(bytes);
+      const bufferInput =
+        data instanceof ArrayBuffer
+          ? data
+          : bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? (bytes.buffer as ArrayBuffer)
+            : bytes.slice().buffer;
       const digest = await globalThis.crypto.subtle.digest(
         'SHA-256',
-        digestInput
+        bufferInput
       );
       return bufferToHex(digest);
     } catch {

@@ -1,4 +1,11 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
 
 export type AppRoute =
   | { name: 'home' }
@@ -127,6 +134,10 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   useEffect(() => {
+    if (/^#\/discover(?:\/|\?|$)/i.test(window.location.hash)) {
+      window.history.replaceState(null, '', '#/');
+      setRoute({ name: 'home' });
+    }
     const syncFromHash = () => {
       if (/^#\/discover(?:\/|\?|$)/i.test(window.location.hash)) {
         window.history.replaceState(null, '', '#/');
@@ -134,7 +145,6 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({
       setRoute(parseHash(window.location.hash));
       window.scrollTo({ top: 0, behavior: 'auto' });
     };
-    syncFromHash();
     window.addEventListener('hashchange', syncFromHash);
     return () => window.removeEventListener('hashchange', syncFromHash);
   }, []);
@@ -142,7 +152,9 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({
   const navigate = useCallback((nextRoute: AppRoute) => {
     const targetHash = buildRouteHash(nextRoute);
     if (window.location.hash === targetHash) {
-      setRoute(nextRoute);
+      setRoute((prev) =>
+        buildRouteHash(prev) === targetHash ? prev : nextRoute
+      );
     } else {
       window.location.hash = targetHash;
     }
@@ -156,8 +168,13 @@ export const RouterProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, [navigate]);
 
+  const value = useMemo<RouterContextValue>(
+    () => ({ route, navigate, goBack }),
+    [route, navigate, goBack]
+  );
+
   return (
-    <RouterContext.Provider value={{ route, navigate, goBack }}>
+    <RouterContext.Provider value={value}>
       {children}
     </RouterContext.Provider>
   );
