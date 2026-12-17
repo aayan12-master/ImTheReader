@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+
+# Build artifacts & TypeScript incremental cache
+dist/
+dist-ssr/
+*.tsbuildinfo
+*.local
+
+# Vite & toolchain caches
+.vite/
+.eslintcache
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Test reports, coverage & Playwright browser artifacts
+coverage/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Editor & OS temporary files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*.tmp
+*.temp
+*~

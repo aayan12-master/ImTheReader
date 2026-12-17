@@ -1,0 +1,70 @@
+import type { AppSettings, ReaderSettings } from '../types';
+
+const STORAGE_KEY = 'imthereader:settings:v1';
+
+export const DEFAULT_READER_SETTINGS: ReaderSettings = {
+  readingTheme: 'paper',
+  fontFamily: 'literata',
+  fontSize: 19,
+  lineHeight: 1.72,
+  letterSpacing: 0,
+  paragraphSpacing: 1.1,
+  columnWidth: 'wide',
+  textAlign: 'left',
+  epubFlow: 'paginated',
+  pdfMode: 'single',
+  pdfScale: 1.0,
+  pdfAdaptTheme: true,
+  autoHideToolbar: true,
+};
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  readerName: 'Reader',
+  websiteAppearance: 'cream',
+  libraryView: 'grid',
+  reader: DEFAULT_READER_SETTINGS,
+  accessibility: {
+    reducedMotion: false,
+    highContrastFocus: false,
+    largerTouchTargets: false,
+    announcePageChanges: true,
+  },
+  goals: {
+    dailyMinutes: 25,
+    yearlyBooks: 18,
+  },
+};
+
+export function loadAppSettings(): AppSettings {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_APP_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      ...DEFAULT_APP_SETTINGS,
+      ...parsed,
+      reader: {
+        ...DEFAULT_READER_SETTINGS,
+        ...(parsed.reader ?? {}),
+      },
+      accessibility: {
+        ...DEFAULT_APP_SETTINGS.accessibility,
+        ...(parsed.accessibility ?? {}),
+      },
+      goals: {
+        ...DEFAULT_APP_SETTINGS.goals,
+        ...(parsed.goals ?? {}),
+      },
+    };
+  } catch {
+    return DEFAULT_APP_SETTINGS;
+  }
+}
+
+export function saveAppSettings(settings: AppSettings): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota issues for lightweight preferences
+  }
+}
