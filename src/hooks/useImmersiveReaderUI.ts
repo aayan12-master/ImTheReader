@@ -320,6 +320,5 @@ export function useImmersiveReaderUI({
     setToolbarHovered,
     resetIdleTimer: scheduleIdleTimer,
     handleScrollActivity,
-    clearIdleTimer,
   };
 }

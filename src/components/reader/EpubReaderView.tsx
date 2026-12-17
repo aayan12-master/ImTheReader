@@ -31,9 +31,10 @@ import {
 } from '../../themes/readingThemes';
 import {
   areReaderPropsEqual,
-  createSwipeTracker,
   createTapTracker,
+  createUnifiedSwipeController,
   isPointInsideActiveSelection,
+  subscribeFullscreenAndOrientationChange,
   type PageTurnDirection,
 } from '../../utils/readerGestures';
 import { usePageTurnTransition } from '../../hooks/usePageTurnTransition';
@@ -318,6 +319,31 @@ export const EpubReaderView = React.memo(
     const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isPaginated);
     const triggerTurnRef = useRef(triggerTurn);
     triggerTurnRef.current = triggerTurn;
+    const stageSwipeRef = useRef(
+      createUnifiedSwipeController({
+        isEnabled: () => settingsRef.current.epubFlow === 'paginated',
+        getSelection: () => {
+          try {
+            const list = renditionRef.current?.getContents() as unknown as Contents[] | undefined;
+            return list?.[0]?.window?.getSelection?.() ?? window.getSelection();
+          } catch {
+            return window.getSelection();
+          }
+        },
+        onSwipe: (swipeDir) => {
+          if (!renditionRef.current) return;
+          navRevisionRef.current += 1;
+          isRealigningRef.current = false;
+          pendingAnchorCfiRef.current = undefined;
+          pendingTurnDirRef.current = swipeDir;
+          clearPulseOverlay();
+          clearIframeSelection(renditionRef.current);
+          onBeforeKeyTurnRef.current?.();
+          if (swipeDir === 'next') void renditionRef.current.next();
+          else void renditionRef.current.prev();
+        },
+      })
+    );
 
     const clearPulseOverlay = useCallback(() => {
       activePulseCleanupRef.current?.();
@@ -366,17 +392,20 @@ export const EpubReaderView = React.memo(
           letter-spacing: ${rs.letterSpacing}em !important;
           text-align: ${rs.textAlign} !important;
           -webkit-font-smoothing: antialiased;
-          -webkit-text-size-adjust: 100%;
+          -webkit-text-size-adjust: 100% !important;
+          text-size-adjust: 100% !important;
+          touch-action: ${isScrolled ? 'auto' : 'pan-y'} !important;
           box-sizing: border-box;
         }
         body {
           -webkit-user-select: text;
           user-select: text;
           overflow-wrap: break-word;
+          box-sizing: border-box !important;
           ${
             isScrolled
               ? `width: min(94%, ${colMaxWidth}px) !important; max-width: 100% !important; margin: 0 auto !important; padding: 20px clamp(12px, 4vw, 24px) 56px !important; box-sizing: border-box !important; overflow-x: hidden !important;`
-              : `padding-top: 18px !important; padding-bottom: 18px !important;`
+              : `margin-top: 0 !important; margin-bottom: 0 !important; padding-top: 18px !important; padding-bottom: 18px !important;`
           }
         }
         img, svg, video, figure, canvas, table {
@@ -933,9 +962,7 @@ export const EpubReaderView = React.memo(
         }
 
         syncHighlightsOnRendition(rendition, true);
-        if (reason === 'style') {
-          pendingAnchorCfiRef.current = undefined;
-        }
+        pendingAnchorCfiRef.current = undefined;
       },
       [applyStylesToContents, syncHighlightsOnRendition]
     );
@@ -991,6 +1018,8 @@ export const EpubReaderView = React.memo(
             '.epub-container'
           ) as HTMLElement | null;
           if (epubScroller) {
+            epubScroller.style.touchAction =
+              flow === 'paginated' ? 'pan-y' : 'auto';
             const onContainerScroll = () => {
               if (!isRealigningRef.current && settingsRef.current.epubFlow === 'scrolled') {
                 pendingAnchorCfiRef.current = undefined;
@@ -1012,8 +1041,22 @@ export const EpubReaderView = React.memo(
             applyStylesToContents(contents);
 
             const tapTracker = createTapTracker();
-            const swipeTracker = createSwipeTracker();
             const doc = contents.document;
+            const swipeCtrl = createUnifiedSwipeController({
+              isEnabled: () => settingsRef.current.epubFlow === 'paginated',
+              getSelection: () => contents.window?.getSelection?.() ?? null,
+              onSwipe: (swipeDir) => {
+                navRevisionRef.current += 1;
+                isRealigningRef.current = false;
+                pendingAnchorCfiRef.current = undefined;
+                pendingTurnDirRef.current = swipeDir;
+                clearPulseOverlay();
+                clearIframeSelection(rendition);
+                onBeforeKeyTurnRef.current?.();
+                if (swipeDir === 'next') void rendition.next();
+                else void rendition.prev();
+              },
+            });
 
             const onDocKeyDown = (e: KeyboardEvent) => {
               const target = e.target as HTMLElement | null;
@@ -1099,13 +1142,7 @@ export const EpubReaderView = React.memo(
                 e.pointerType,
                 sel
               );
-              swipeTracker.recordStart(
-                e.clientX,
-                e.clientY,
-                e.pointerType,
-                e.target,
-                sel
-              );
+              swipeCtrl.onPointerDown(e);
               const tol = e.pointerType === 'touch' ? 8 : 2;
               const insideSelection = isPointInsideActiveSelection(
                 sel,
@@ -1116,35 +1153,43 @@ export const EpubReaderView = React.memo(
               onContentPointerDownRef.current?.({ insideSelection });
             };
 
+            const onDocPointerMoveCapture = (e: PointerEvent) => {
+              swipeCtrl.onPointerMove(e);
+            };
+
             const onDocPointerUpCapture = (e: PointerEvent) => {
-              const sel = contents.window?.getSelection?.() ?? null;
-              const swipeDir = swipeTracker.consumeSwipe(
-                e.clientX,
-                e.clientY,
-                sel,
-                settingsRef.current.epubFlow === 'paginated'
-              );
-              if (swipeDir) {
-                navRevisionRef.current += 1;
-                isRealigningRef.current = false;
-                pendingAnchorCfiRef.current = undefined;
-                pendingTurnDirRef.current = swipeDir;
-                clearPulseOverlay();
-                clearIframeSelection(rendition);
-                onBeforeKeyTurnRef.current?.();
-                if (swipeDir === 'next') void rendition.next();
-                else void rendition.prev();
-              }
+              swipeCtrl.onPointerUp(e);
               onContentPointerEndRef.current?.();
             };
 
             const onDocPointerCancelCapture = () => {
-              swipeTracker.reset();
+              swipeCtrl.onPointerCancel();
               onContentPointerEndRef.current?.();
             };
 
+            const onDocTouchStartCapture = (e: TouchEvent) => {
+              swipeCtrl.onTouchStart(e);
+            };
+
+            const onDocTouchMoveCapture = (e: TouchEvent) => {
+              swipeCtrl.onTouchMove(e);
+            };
+
+            const onDocTouchEndCapture = (e: TouchEvent) => {
+              swipeCtrl.onTouchEnd(e);
+            };
+
+            const onDocTouchCancelCapture = () => {
+              swipeCtrl.onTouchCancel();
+            };
+
             const onDocClick = (e: MouseEvent) => {
-              if (Date.now() - lastMarkClickRef.current < 250) return;
+              if (
+                Date.now() - lastMarkClickRef.current < 250 ||
+                swipeCtrl.wasRecentSwipe()
+              ) {
+                return;
+              }
               const { shouldToggle, isCleanClick } = tapTracker.consumeTap(
                 e.clientX,
                 e.clientY,
@@ -1162,16 +1207,38 @@ export const EpubReaderView = React.memo(
             doc.addEventListener('keydown', onDocKeyDown);
             doc.addEventListener('pointermove', onDocPointerMove);
             doc.addEventListener('pointerdown', onDocPointerDownCapture, true);
+            doc.addEventListener('pointermove', onDocPointerMoveCapture, true);
             doc.addEventListener('pointerup', onDocPointerUpCapture, true);
             doc.addEventListener('pointercancel', onDocPointerCancelCapture, true);
+            doc.addEventListener('touchstart', onDocTouchStartCapture, {
+              capture: true,
+              passive: true,
+            });
+            doc.addEventListener('touchmove', onDocTouchMoveCapture, {
+              capture: true,
+              passive: true,
+            });
+            doc.addEventListener('touchend', onDocTouchEndCapture, {
+              capture: true,
+              passive: true,
+            });
+            doc.addEventListener('touchcancel', onDocTouchCancelCapture, {
+              capture: true,
+              passive: true,
+            });
             doc.addEventListener('click', onDocClick);
 
             const cleanupListeners = () => {
               doc.removeEventListener('keydown', onDocKeyDown);
               doc.removeEventListener('pointermove', onDocPointerMove);
               doc.removeEventListener('pointerdown', onDocPointerDownCapture, true);
+              doc.removeEventListener('pointermove', onDocPointerMoveCapture, true);
               doc.removeEventListener('pointerup', onDocPointerUpCapture, true);
               doc.removeEventListener('pointercancel', onDocPointerCancelCapture, true);
+              doc.removeEventListener('touchstart', onDocTouchStartCapture, true);
+              doc.removeEventListener('touchmove', onDocTouchMoveCapture, true);
+              doc.removeEventListener('touchend', onDocTouchEndCapture, true);
+              doc.removeEventListener('touchcancel', onDocTouchCancelCapture, true);
               doc.removeEventListener('click', onDocClick);
               iframeCleanups.delete(cleanupListeners);
             };
@@ -1441,17 +1508,15 @@ export const EpubReaderView = React.memo(
         lastObservedSizeRef.current = { w: el.clientWidth, h: el.clientHeight };
       }
       let timer: number | undefined;
-      const ro = new ResizeObserver(() => {
+      const scheduleRealign = (force = false) => {
         const w = el.clientWidth;
         const h = el.clientHeight;
         if (w <= 0 || h <= 0) return;
         const dw = Math.abs(w - lastObservedSizeRef.current.w);
         const dh = Math.abs(h - lastObservedSizeRef.current.h);
-        if (dw <= 2 && dh <= 2) {
+        if (!force && dw <= 2 && dh <= 2) {
           return;
         }
-        // Snapshot the current reading position immediately before any debounced
-        // relayout or rapid consecutive chrome height transitions overwrite it.
         if (!pendingAnchorCfiRef.current && latestCfiRef.current) {
           pendingAnchorCfiRef.current = latestCfiRef.current;
         }
@@ -1461,11 +1526,16 @@ export const EpubReaderView = React.memo(
           const rendition = renditionRef.current;
           if (!rendition) return;
           void realignRenditionLayout(rendition, el, 'resize');
-        }, 90);
+        }, force ? 140 : 95);
+      };
+      const unsubFs = subscribeFullscreenAndOrientationChange(() => {
+        scheduleRealign(true);
       });
+      const ro = new ResizeObserver(() => scheduleRealign(false));
       ro.observe(el);
       return () => {
         window.clearTimeout(timer);
+        unsubFs();
         ro.disconnect();
       };
     }, [ready, realignRenditionLayout]);
@@ -1575,6 +1645,14 @@ export const EpubReaderView = React.memo(
         <div ref={stageRef} className="h-full w-full flex justify-center">
           <div
             ref={containerRef}
+            onPointerDown={(e) => stageSwipeRef.current.onPointerDown(e)}
+            onPointerMove={(e) => stageSwipeRef.current.onPointerMove(e)}
+            onPointerUp={(e) => stageSwipeRef.current.onPointerUp(e)}
+            onPointerCancel={() => stageSwipeRef.current.onPointerCancel()}
+            onTouchStart={(e) => stageSwipeRef.current.onTouchStart(e)}
+            onTouchMove={(e) => stageSwipeRef.current.onTouchMove(e)}
+            onTouchEnd={(e) => stageSwipeRef.current.onTouchEnd(e)}
+            onTouchCancel={() => stageSwipeRef.current.onTouchCancel()}
             style={
               {
                 '--reader-max-width': `${colMaxWidth}px`,

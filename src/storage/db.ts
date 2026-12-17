@@ -102,11 +102,6 @@ export async function getAllBooks(): Promise<BookRecord[]> {
   return db.getAll('books');
 }
 
-export async function getBook(id: string): Promise<BookRecord | undefined> {
-  const db = await getDB();
-  return db.get('books', id);
-}
-
 export async function saveBookWithFile(
   book: BookRecord,
   buffer: ArrayBuffer,
@@ -177,11 +172,6 @@ export async function deleteBookAndAnnotations(bookId: string): Promise<void> {
 export async function getAllBookmarks(): Promise<Bookmark[]> {
   const db = await getDB();
   return db.getAll('bookmarks');
-}
-
-export async function saveBookmark(bookmark: Bookmark): Promise<void> {
-  const db = await getDB();
-  await db.put('bookmarks', bookmark);
 }
 
 /**

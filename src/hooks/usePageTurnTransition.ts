@@ -87,5 +87,5 @@ export function usePageTurnTransition(enabled: boolean) {
     );
   }, [turnState, enabled]);
 
-  return { stageRef, turnState, triggerTurn, clearTurn };
+  return { stageRef, turnState, triggerTurn };
 }

@@ -58,8 +58,12 @@ import {
 } from '../components/reader/HighlightPopover';
 import { useImmersiveReaderUI } from '../hooks/useImmersiveReaderUI';
 import {
+  exitDocumentFullscreen,
+  getFullscreenElement,
   isEventInsideHighlightToolbar,
   isPointInsideActiveSelection,
+  requestElementFullscreen,
+  subscribeFullscreenAndOrientationChange,
 } from '../utils/readerGestures';
 
 interface ReaderPageProps {
@@ -190,6 +194,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const dismissTapResetTimerRef = useRef<number | undefined>(undefined);
   const enteredNativeFsRef = useRef(false);
   const prevAutoHideRef = useRef(settings.reader.autoHideToolbar);
+  const autoHideToolbarRef = useRef(settings.reader.autoHideToolbar);
+  autoHideToolbarRef.current = settings.reader.autoHideToolbar;
   const [toolbarHeights, setToolbarHeights] = useState({ top: 57, bottom: 47 });
 
   useEffect(() => {
@@ -354,6 +360,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
 
   // Track rendered header/footer heights for immersive floating overlay clearance
   useEffect(() => {
+    let rafId = 0;
     const measure = () => {
       const topH = headerRef.current?.offsetHeight ?? 57;
       const bottomH = footerRef.current?.offsetHeight ?? 47;
@@ -363,12 +370,23 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
           : { top: topH, bottom: bottomH }
       );
     };
+    const scheduleMeasure = () => {
+      window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(measure);
+    };
     measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(measure);
-    if (headerRef.current) ro.observe(headerRef.current);
-    if (footerRef.current) ro.observe(footerRef.current);
-    return () => ro.disconnect();
+    const unsubFs = subscribeFullscreenAndOrientationChange(scheduleMeasure);
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(measure)
+        : null;
+    if (ro && headerRef.current) ro.observe(headerRef.current);
+    if (ro && footerRef.current) ro.observe(footerRef.current);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      unsubFs();
+      ro?.disconnect();
+    };
   }, [book?.id, libraryLoading]);
 
   // Close floating Reader Panel when clicking outside without blocking selection
@@ -411,42 +429,47 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     prevAutoHideRef.current = next;
     if (next) {
       enterImmersive();
-    } else if (!document.fullscreenElement) {
+    } else if (!getFullscreenElement()) {
       exitImmersive();
     }
   }, [settings.reader.autoHideToolbar, enterImmersive, exitImmersive]);
 
-  // Fullscreen state sync (handles browser Escape / native fullscreen exit cleanly)
+  // Fullscreen state sync (handles Escape, back-swipe exit, and WebKit fullscreen events cleanly)
   useEffect(() => {
     const onFsChange = () => {
-      const active = Boolean(document.fullscreenElement);
+      const active = Boolean(getFullscreenElement());
       setIsNativeFullscreen(active);
       if (!active && enteredNativeFsRef.current) {
         enteredNativeFsRef.current = false;
-        exitImmersive();
+        if (!autoHideToolbarRef.current) {
+          exitImmersive();
+        }
       }
     };
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    return subscribeFullscreenAndOrientationChange(onFsChange);
   }, [exitImmersive]);
 
   const toggleFullscreen = useCallback(async () => {
-    if (ui.immersive) {
+    const fsActive = Boolean(getFullscreenElement());
+    if (fsActive || (ui.immersive && !autoHideToolbarRef.current)) {
       enteredNativeFsRef.current = false;
-      exitImmersive();
-      if (document.fullscreenElement) {
-        await document.exitFullscreen().catch(() => undefined);
+      if (!autoHideToolbarRef.current) {
+        exitImmersive();
+      }
+      if (fsActive) {
+        await exitDocumentFullscreen().catch(() => undefined);
       }
       return;
     }
 
     enterImmersive();
-    if (rootRef.current?.requestFullscreen && !document.fullscreenElement) {
+    if (rootRef.current && !getFullscreenElement()) {
       try {
-        await rootRef.current.requestFullscreen();
-        enteredNativeFsRef.current = true;
+        enteredNativeFsRef.current = await requestElementFullscreen(
+          rootRef.current
+        );
       } catch {
-        // Native fullscreen blocked/unavailable — retain app-level immersive mode
+        // Native fullscreen blocked/unavailable (e.g. mobile Safari) — retain app-level immersive mode
         enteredNativeFsRef.current = false;
       }
     }
@@ -1082,6 +1105,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     <div
       ref={rootRef}
       data-immersive={ui.immersive ? 'true' : 'false'}
+      data-native-fullscreen={isNativeFullscreen ? 'true' : 'false'}
       onPointerMove={handleRootPointerMove}
       style={{
         backgroundColor: tokens.background,
@@ -1120,7 +1144,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
           backgroundColor: tokens.toolbarBg,
           borderColor: tokens.borderColor,
         }}
-        className={`reader-header pt-safe border-b transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+        className={`reader-header pt-safe px-safe border-b transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
           headerInFlow ? 'relative z-30' : 'absolute top-0 inset-x-0 z-30'
         } ${
           topShown
@@ -1267,7 +1291,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         {/* Reading Column Stage */}
         <div
           data-reader-stage
-          className={`reader-main-content row-start-1 col-start-1 h-full relative flex items-center ${
+          className={`reader-main-content row-start-1 col-start-1 h-full relative flex items-center px-safe ${
             !headerInFlow ? 'pt-safe' : ''
           } ${!footerInFlow ? 'pb-safe' : ''}`}
         >
@@ -1415,7 +1439,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
           borderColor: tokens.borderColor,
           color: tokens.secondaryText,
         }}
-        className={`reader-footer pb-safe border-t transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+        className={`reader-footer pb-safe px-safe border-t transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
           footerInFlow ? 'relative z-30' : 'absolute bottom-0 inset-x-0 z-30'
         } ${
           bottomShown

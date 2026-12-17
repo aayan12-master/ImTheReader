@@ -5,7 +5,9 @@ import {
 } from '../useImmersiveReaderUI';
 import {
   createDirectionalScrollTracker,
+  createUnifiedSwipeController,
   isPointInsideActiveSelection,
+  type PageTurnDirection,
 } from '../../utils/readerGestures';
 
 const baseImmersive: ReadingUIState = {
@@ -175,5 +177,89 @@ describe('Active selection hit-testing', () => {
         100
       )
     ).toBe(false);
+  });
+});
+
+describe('Unified Mobile Swipe Controller', () => {
+  it('keeps TouchEvent swipe working if pointercancel fires mid-drag and ignores multi-touch pinch', () => {
+    const turns: PageTurnDirection[] = [];
+    const ctrl = createUnifiedSwipeController({
+      isEnabled: () => true,
+      getSelection: () => null,
+      onSwipe: (d) => turns.push(d),
+    });
+
+    // Simulate mobile browser firing pointerdown + touchstart -> pointercancel -> touchmove -> touchend
+    ctrl.onPointerDown({ clientX: 280, clientY: 320, pointerType: 'touch', isPrimary: true, target: null });
+    ctrl.onTouchStart({ touches: [{ clientX: 280, clientY: 320 },] as unknown as TouchList, target: null });
+    ctrl.onPointerCancel();
+    ctrl.onTouchMove({ touches: [{ clientX: 160, clientY: 324 }] as unknown as TouchList });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 160, clientY: 324 }] as unknown as TouchList,
+    });
+    expect(turns).toEqual(['next']);
+
+    // Two-finger pinch must NOT turn pages even if ended sequentially
+    ctrl.onTouchStart({
+      touches: [
+        { clientX: 150, clientY: 300 },
+        { clientX: 240, clientY: 300 },
+      ] as unknown as TouchList,
+      target: null,
+    });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 280, clientY: 300 }] as unknown as TouchList,
+    });
+    expect(turns).toEqual(['next']);
+  });
+
+  it('rejects vertical scrolls and deduplicates back-to-back pointerup and touchend', () => {
+    const turns: PageTurnDirection[] = [];
+    const ctrl = createUnifiedSwipeController({
+      isEnabled: () => true,
+      getSelection: () => null,
+      onSwipe: (d) => turns.push(d),
+    });
+
+    // Vertical scroll must be ignored
+    ctrl.onTouchStart({ touches: [{ clientX: 200, clientY: 400 }] as unknown as TouchList, target: null });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 225, clientY: 220 }] as unknown as TouchList,
+    });
+    expect(turns).toEqual([]);
+
+    // Pointer-only horizontal swipe triggers prev once cleanly
+    ctrl.onPointerDown({ clientX: 100, clientY: 300, pointerType: 'touch', isPrimary: true, target: null });
+    ctrl.onPointerUp({ clientX: 220, clientY: 305, pointerType: 'touch' });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 220, clientY: 305 }] as unknown as TouchList,
+    });
+    expect(turns).toEqual(['prev']);
+  });
+
+  it('supports synthetic PointerEvents (isPrimary: false) while rejecting 2-pointerId pinch', () => {
+    const turns: PageTurnDirection[] = [];
+    const ctrl = createUnifiedSwipeController({
+      isEnabled: () => true,
+      getSelection: () => null,
+      onSwipe: (d) => turns.push(d),
+    });
+
+    // Synthetic PointerEvent defaults isPrimary to false when omitted
+    ctrl.onPointerDown({ clientX: 280, clientY: 300, pointerType: 'touch', isPrimary: false, pointerId: 0, target: null });
+    ctrl.onPointerMove({ clientX: 180, clientY: 302, pointerType: 'touch', isPrimary: false, pointerId: 0 });
+    ctrl.onPointerUp({ clientX: 140, clientY: 304, pointerType: 'touch', pointerId: 0 });
+    expect(turns).toEqual(['next']);
+
+    // Multi-pointer pinch using distinct pointerIds must be rejected
+    ctrl.onPointerDown({ clientX: 100, clientY: 300, pointerType: 'touch', isPrimary: true, pointerId: 1, target: null });
+    ctrl.onPointerDown({ clientX: 220, clientY: 300, pointerType: 'touch', isPrimary: false, pointerId: 2, target: null });
+    ctrl.onPointerUp({ clientX: 260, clientY: 300, pointerType: 'touch', pointerId: 2 });
+    ctrl.onPointerUp({ clientX: 250, clientY: 300, pointerType: 'touch', pointerId: 1 });
+    expect(turns).toEqual(['next']);
   });
 });

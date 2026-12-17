@@ -33,8 +33,9 @@ import {
 } from '../../themes/readingThemes';
 import {
   areReaderPropsEqual,
-  createSwipeTracker,
   createTapTracker,
+  createUnifiedSwipeController,
+  subscribeFullscreenAndOrientationChange,
 } from '../../utils/readerGestures';
 import { usePageTurnTransition } from '../../hooks/usePageTurnTransition';
 import type { SelectionDraft } from './HighlightPopover';
@@ -253,8 +254,21 @@ export const TxtReaderView = React.memo(
     const viewportRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
     const tapTrackerRef = useRef(createTapTracker());
-    const swipeTrackerRef = useRef(createSwipeTracker());
     const isPaginated = readerSettings.epubFlow === 'paginated';
+    const isPaginatedRef = useRef(isPaginated);
+    isPaginatedRef.current = isPaginated;
+    const goNextRef = useRef<() => void>(() => undefined);
+    const goPrevRef = useRef<() => void>(() => undefined);
+    const swipeCtrlRef = useRef(
+      createUnifiedSwipeController({
+        isEnabled: () => isPaginatedRef.current,
+        getSelection: () => window.getSelection(),
+        onSwipe: (dir) => {
+          if (dir === 'next') goNextRef.current();
+          else goPrevRef.current();
+        },
+      })
+    );
     const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isPaginated);
 
     const parsed = useMemo(() => {
@@ -268,6 +282,10 @@ export const TxtReaderView = React.memo(
       return Math.max(0, Math.min(parsed.chapters.length - 1, start));
     });
     const [pageIndex, setPageIndex] = useState(0);
+    const pageIndexRef = useRef(pageIndex);
+    pageIndexRef.current = pageIndex;
+    const chapterIndexRef = useRef(chapterIndex);
+    chapterIndexRef.current = chapterIndex;
     const [pages, setPages] = useState<TxtPageSlice[][]>(() => [
       [{ paraIndex: 0, textStart: 0, textEnd: 0 }],
     ]);
@@ -305,6 +323,9 @@ export const TxtReaderView = React.memo(
       initialJump === undefined
         ? bookRecord.progress.paragraphIndex ?? 0
         : 0
+    );
+    const anchorCharOffsetRef = useRef<number | undefined>(
+      initialJump?.charOffset ?? bookRecord.progress.charOffset
     );
     const paginationRevisionRef = useRef(0);
     const isPaginatingRef = useRef(readerSettings.epubFlow === 'paginated');
@@ -373,6 +394,7 @@ export const TxtReaderView = React.memo(
           if (readerSettings.epubFlow === 'paginated') {
             isPaginatingRef.current = true;
           }
+          anchorCharOffsetRef.current = req.charOffset;
           setChapterIndex(clampedChap);
           setPageIndex(0);
           setScrolledAnchor({ paraIndex: targetParaIndex, scrollRatio: 0 });
@@ -380,11 +402,13 @@ export const TxtReaderView = React.memo(
           if (!isPaginatingRef.current) {
             if (foundPage >= 0) {
               pendingOffsetRef.current = undefined;
+              anchorCharOffsetRef.current = req.charOffset;
               setPageIndex(foundPage);
             }
             setArrivalTick((t) => t + 1);
           }
         } else {
+          anchorCharOffsetRef.current = req.charOffset;
           setScrolledAnchor({ paraIndex: targetParaIndex, scrollRatio: 0 });
           setArrivalTick((t) => t + 1);
         }
@@ -413,6 +437,7 @@ export const TxtReaderView = React.memo(
       let prevW = el.clientWidth;
       let prevH = el.clientHeight;
       let rafId = 0;
+      let delayedTimer: number | undefined;
 
       const commitSize = () => {
         const w = el.clientWidth;
@@ -447,13 +472,22 @@ export const TxtReaderView = React.memo(
       };
 
       setViewportSize({ width: el.clientWidth, height: el.clientHeight });
+      const unsubFs = subscribeFullscreenAndOrientationChange(() => {
+        window.clearTimeout(delayedTimer);
+        delayedTimer = window.setTimeout(() => {
+          window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(commitSize);
+        }, 120);
+      });
       const ro = new ResizeObserver(() => {
         window.cancelAnimationFrame(rafId);
         rafId = window.requestAnimationFrame(commitSize);
       });
       ro.observe(el);
       return () => {
+        window.clearTimeout(delayedTimer);
         window.cancelAnimationFrame(rafId);
+        unsubFs();
         ro.disconnect();
       };
     }, [readerSettings.epubFlow]);
@@ -529,7 +563,14 @@ export const TxtReaderView = React.memo(
 
         const verticalReserve = viewportSize.height < 500 ? 48 : 96;
         const availHeight = Math.max(180, viewportSize.height - verticalReserve);
-        const padX = viewportSize.width < 640 ? 16 : 32;
+        const basePadX = viewportSize.width < 640 ? 16 : 32;
+        const vpEl = viewportRef.current;
+        const vpStyle = vpEl ? window.getComputedStyle(vpEl) : null;
+        const computedPadX = vpStyle
+          ? (parseFloat(vpStyle.paddingLeft) || 0) +
+            (parseFloat(vpStyle.paddingRight) || 0)
+          : 0;
+        const padX = Math.max(basePadX, computedPadX);
         const availInner = Math.max(220, viewportSize.width - padX);
         const effectiveWidth = Math.min(
           colMaxWidth,
@@ -549,6 +590,8 @@ export const TxtReaderView = React.memo(
         measurer.style.letterSpacing = `${readerSettings.letterSpacing}em`;
         measurer.style.textAlign = readerSettings.textAlign;
         measurer.style.overflowWrap = 'anywhere';
+        measurer.style.setProperty('-webkit-text-size-adjust', '100%');
+        measurer.style.setProperty('text-size-adjust', '100%');
         document.body.appendChild(measurer);
 
         const headerEl = document.createElement('div');
@@ -733,6 +776,7 @@ export const TxtReaderView = React.memo(
             const foundPage = findSliceForTarget(safePages, targetMeta, off);
             if (foundPage >= 0) {
               anchorParaRef.current = targetMeta.index;
+              pageIndexRef.current = foundPage;
               setPageIndex(foundPage);
               if (pendingNav) {
                 pendingNav.targetParaIndex = targetMeta.index;
@@ -743,17 +787,26 @@ export const TxtReaderView = React.memo(
           }
         }
 
-        // 2) Keep anchored to the reader's current paragraph across typography reflows
+        // 2) Keep anchored to the reader's exact character offset / paragraph across typography & fullscreen reflows
         const anchorPara = anchorParaRef.current;
-        const anchoredPage = safePages.findIndex((slices) =>
-          slices.some((s) => s.paraIndex === anchorPara)
-        );
+        const anchorMeta = paragraphMetas[anchorPara];
+        const anchoredPage = anchorMeta
+          ? findSliceForTarget(safePages, anchorMeta, anchorCharOffsetRef.current)
+          : safePages.findIndex((slices) =>
+              slices.some((s) => s.paraIndex === anchorPara)
+            );
         if (anchoredPage >= 0) {
+          pageIndexRef.current = anchoredPage;
           setPageIndex(anchoredPage);
         } else {
           setPageIndex((prev) => {
             const clamped = Math.min(prev, safePages.length - 1);
-            anchorParaRef.current = safePages[clamped]?.[0]?.paraIndex ?? 0;
+            pageIndexRef.current = clamped;
+            const fallbackSlice = safePages[clamped]?.[0];
+            anchorParaRef.current = fallbackSlice?.paraIndex ?? 0;
+            anchorCharOffsetRef.current =
+              (paragraphMetas[anchorParaRef.current]?.charStart ?? 0) +
+              (fallbackSlice?.textStart ?? 0);
             return clamped;
           });
         }
@@ -993,6 +1046,10 @@ export const TxtReaderView = React.memo(
       const activeMeta = paragraphMetas[activeParaIndex] ?? paragraphMetas[0];
       const sliceOffset = isScrolled ? 0 : firstSlice?.textStart ?? 0;
       const charOffset = (activeMeta?.charStart ?? 0) + sliceOffset;
+      if (!isScrolled && firstSlice) {
+        anchorParaRef.current = activeParaIndex;
+        anchorCharOffsetRef.current = charOffset;
+      }
       const pct = computePercentage(
         chapterIndex,
         pageIndex,
@@ -1037,24 +1094,39 @@ export const TxtReaderView = React.memo(
       clearPulse();
       clearSelection();
       if (readerSettings.epubFlow === 'scrolled') {
-        if (chapterIndex < parsed.chapters.length - 1) {
+        if (chapterIndexRef.current < parsed.chapters.length - 1) {
+          const nextChap = chapterIndexRef.current + 1;
+          chapterIndexRef.current = nextChap;
+          pageIndexRef.current = 0;
           anchorParaRef.current = 0;
-          setChapterIndex((c) => c + 1);
+          anchorCharOffsetRef.current = 0;
+          setChapterIndex(nextChap);
           setPageIndex(0);
           setScrolledAnchor({ paraIndex: 0, scrollRatio: 0 });
           viewportRef.current?.scrollTo({ top: 0 });
         }
         return;
       }
-      if (pageIndex < pages.length - 1) {
-        const nextPg = pageIndex + 1;
-        anchorParaRef.current = pages[nextPg]?.[0]?.paraIndex ?? 0;
+      const curPg = pageIndexRef.current;
+      if (curPg < pages.length - 1) {
+        const nextPg = curPg + 1;
+        const nextSlice = pages[nextPg]?.[0];
+        const nextParaIdx = nextSlice?.paraIndex ?? 0;
+        pageIndexRef.current = nextPg;
+        anchorParaRef.current = nextParaIdx;
+        anchorCharOffsetRef.current =
+          (paragraphMetas[nextParaIdx]?.charStart ?? 0) +
+          (nextSlice?.textStart ?? 0);
         triggerTurn('next');
         setPageIndex(nextPg);
-      } else if (chapterIndex < parsed.chapters.length - 1) {
+      } else if (chapterIndexRef.current < parsed.chapters.length - 1) {
+        const nextChap = chapterIndexRef.current + 1;
+        chapterIndexRef.current = nextChap;
+        pageIndexRef.current = 0;
         anchorParaRef.current = 0;
+        anchorCharOffsetRef.current = 0;
         triggerTurn('next');
-        setChapterIndex((c) => c + 1);
+        setChapterIndex(nextChap);
         setPageIndex(0);
       }
     }, [
@@ -1062,11 +1134,11 @@ export const TxtReaderView = React.memo(
       clearSelection,
       triggerTurn,
       readerSettings.epubFlow,
-      pageIndex,
       pages,
-      chapterIndex,
+      paragraphMetas,
       parsed.chapters.length,
     ]);
+    goNextRef.current = goNext;
 
     const goPrev = useCallback(() => {
       navRevisionRef.current += 1;
@@ -1074,24 +1146,39 @@ export const TxtReaderView = React.memo(
       clearPulse();
       clearSelection();
       if (readerSettings.epubFlow === 'scrolled') {
-        if (chapterIndex > 0) {
+        if (chapterIndexRef.current > 0) {
+          const prevChap = chapterIndexRef.current - 1;
+          chapterIndexRef.current = prevChap;
+          pageIndexRef.current = 0;
           anchorParaRef.current = 0;
-          setChapterIndex((c) => c - 1);
+          anchorCharOffsetRef.current = 0;
+          setChapterIndex(prevChap);
           setPageIndex(0);
           setScrolledAnchor({ paraIndex: 0, scrollRatio: 0 });
           viewportRef.current?.scrollTo({ top: 0 });
         }
         return;
       }
-      if (pageIndex > 0) {
-        const prevPg = pageIndex - 1;
-        anchorParaRef.current = pages[prevPg]?.[0]?.paraIndex ?? 0;
+      const curPg = pageIndexRef.current;
+      if (curPg > 0) {
+        const prevPg = curPg - 1;
+        const prevSlice = pages[prevPg]?.[0];
+        const prevParaIdx = prevSlice?.paraIndex ?? 0;
+        pageIndexRef.current = prevPg;
+        anchorParaRef.current = prevParaIdx;
+        anchorCharOffsetRef.current =
+          (paragraphMetas[prevParaIdx]?.charStart ?? 0) +
+          (prevSlice?.textStart ?? 0);
         triggerTurn('prev');
         setPageIndex(prevPg);
-      } else if (chapterIndex > 0) {
+      } else if (chapterIndexRef.current > 0) {
+        const prevChap = chapterIndexRef.current - 1;
+        chapterIndexRef.current = prevChap;
+        pageIndexRef.current = 0;
         anchorParaRef.current = 0;
+        anchorCharOffsetRef.current = 0;
         triggerTurn('prev');
-        setChapterIndex((c) => c - 1);
+        setChapterIndex(prevChap);
         setPageIndex(0);
       }
     }, [
@@ -1099,10 +1186,10 @@ export const TxtReaderView = React.memo(
       clearSelection,
       triggerTurn,
       readerSettings.epubFlow,
-      pageIndex,
       pages,
-      chapterIndex,
+      paragraphMetas,
     ]);
+    goPrevRef.current = goPrev;
 
     useImperativeHandle(
       ref,
@@ -1299,26 +1386,20 @@ export const TxtReaderView = React.memo(
                 e.pointerType,
                 sel
               );
-              swipeTrackerRef.current.recordStart(
-                e.clientX,
-                e.clientY,
-                e.pointerType,
-                e.target,
-                sel
-              );
+              swipeCtrlRef.current.onPointerDown(e);
             }}
-            onPointerUp={(e) => {
-              const dir = swipeTrackerRef.current.consumeSwipe(
-                e.clientX,
-                e.clientY,
-                window.getSelection(),
-                isPaginated
-              );
-              if (dir === 'next') goNext();
-              else if (dir === 'prev') goPrev();
+            onPointerMove={(e) => swipeCtrlRef.current.onPointerMove(e)}
+            onPointerUp={(e) => swipeCtrlRef.current.onPointerUp(e)}
+            onPointerCancel={() => swipeCtrlRef.current.onPointerCancel()}
+            onTouchStart={(e) => swipeCtrlRef.current.onTouchStart(e)}
+            onTouchMove={(e) => swipeCtrlRef.current.onTouchMove(e)}
+            onTouchEnd={(e) => {
+              swipeCtrlRef.current.onTouchEnd(e);
+              handleSelectionEnd();
             }}
-            onPointerCancel={() => swipeTrackerRef.current.reset()}
+            onTouchCancel={() => swipeCtrlRef.current.onTouchCancel()}
             onClick={(e) => {
+              if (swipeCtrlRef.current.wasRecentSwipe()) return;
               const { shouldToggle } = tapTrackerRef.current.consumeTap(
                 e.clientX,
                 e.clientY,
@@ -1375,7 +1456,6 @@ export const TxtReaderView = React.memo(
           }
         }}
         onMouseUp={handleSelectionEnd}
-        onTouchEnd={handleSelectionEnd}
         className="h-full w-full overflow-y-auto calm-scroll px-2 sm:px-4 py-6 sm:py-9 [@media(max-height:500px)]:py-3"
       >
         <div

@@ -24,8 +24,9 @@ import { computePdfProgressPercentage } from '../../books/progress';
 import { getNavPulseColors } from '../../themes/readingThemes';
 import {
   areReaderPropsEqual,
-  createSwipeTracker,
   createTapTracker,
+  createUnifiedSwipeController,
+  subscribeFullscreenAndOrientationChange,
 } from '../../utils/readerGestures';
 import { usePageTurnTransition } from '../../hooks/usePageTurnTransition';
 import type { SelectionDraft } from './HighlightPopover';
@@ -115,14 +116,13 @@ interface PdfReaderViewProps {
 
 interface PdfPulseState {
   pageNumber: number;
-  kind: 'bookmark' | 'highlight';
   rects?: PdfHighlightRect[];
   scrollRatio?: number;
 }
 
 function computePdfPageTargetWidth(containerWidth: number): number {
   if (containerWidth < 640) {
-    return Math.max(220, containerWidth - 20);
+    return Math.max(220, Math.floor(containerWidth - 22));
   }
   return Math.min(Math.round(containerWidth * 0.92), 1100);
 }
@@ -149,12 +149,6 @@ interface PdfPageCanvasProps {
   onClickHighlight: (
     highlight: Highlight,
     coords: { x: number; y: number }
-  ) => void;
-  onTapToggleChrome?: () => void;
-  onScrollActivity?: (
-    scrollTop: number,
-    clientHeight: number,
-    scrollHeight: number
   ) => void;
 }
 
@@ -408,7 +402,9 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       data-pdf-page={pageNumber}
       onPointerDown={(e) => {
         pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
-        textLayerRef.current?.classList.add('selecting');
+        if (e.pointerType !== 'touch') {
+          textLayerRef.current?.classList.add('selecting');
+        }
       }}
       onPointerCancel={() => {
         pointerDownPosRef.current = null;
@@ -623,10 +619,27 @@ export const PdfReaderView = React.memo(
   ) => {
     const containerRef = useRef<HTMLDivElement>(null);
     const tapTrackerRef = useRef(createTapTracker());
-    const swipeTrackerRef = useRef(createSwipeTracker());
     const continuousScrollRafRef = useRef(0);
     const isSingleMode = readerSettings.pdfMode === 'single';
+    const isSingleModeRef = useRef(isSingleMode);
+    isSingleModeRef.current = isSingleMode;
     const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isSingleMode);
+    const goToPageRef = useRef<(pageNum: number) => void>(() => undefined);
+    const currentPageRef = useRef(1);
+    const swipeCtrlRef = useRef(
+      createUnifiedSwipeController({
+        isEnabled: () => {
+          const el = containerRef.current;
+          const noHorizPan = !el || el.scrollWidth <= el.clientWidth + 12;
+          return isSingleModeRef.current && noHorizPan;
+        },
+        getSelection: () => window.getSelection(),
+        onSwipe: (dir) => {
+          const cur = currentPageRef.current;
+          goToPageRef.current(dir === 'next' ? cur + 1 : cur - 1);
+        },
+      })
+    );
     const lastObservedSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
     const scrollAnchorRef = useRef<{ page: number; offsetRatio: number } | null>(null);
     const programmaticScrollLockRef = useRef(false);
@@ -647,6 +660,7 @@ export const PdfReaderView = React.memo(
     const [currentPage, setCurrentPage] = useState(
       initialJump?.page ?? bookRecord.progress.page ?? 1
     );
+    currentPageRef.current = currentPage;
     const [containerWidth, setContainerWidth] = useState(() =>
       typeof window !== 'undefined' ? Math.min(window.innerWidth, 760) : 760
     );
@@ -919,7 +933,6 @@ export const PdfReaderView = React.memo(
           window.clearTimeout(pulseTimerRef.current);
           setActivePulse({
             pageNumber: pageNum,
-            kind: req.kind,
             rects: req.pdfRects,
             scrollRatio: req.scrollRatio,
           });
@@ -1049,6 +1062,19 @@ export const PdfReaderView = React.memo(
           if (heightChanged) {
             // Brief guard so browser scroll clamping on shorter viewports cannot flip currentPage
             lockProgrammaticScroll(180);
+            if (numPages === 1) {
+              const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+              const ratio =
+                maxScroll > 0
+                  ? Math.min(1, Math.max(0, el.scrollTop / maxScroll))
+                  : 0;
+              setSinglePageScroll((prev) =>
+                Math.abs(prev.maxScroll - maxScroll) <= 4 &&
+                Math.abs(prev.scrollRatio - ratio) < 0.02
+                  ? prev
+                  : { maxScroll, scrollRatio: ratio }
+              );
+            }
           }
           return;
         }
@@ -1084,15 +1110,23 @@ export const PdfReaderView = React.memo(
           });
         }
       };
+      let delayedTimer: number | undefined;
       update();
+      const unsubFs = subscribeFullscreenAndOrientationChange(() => {
+        window.clearTimeout(delayedTimer);
+        delayedTimer = window.setTimeout(update, 120);
+      });
       const ro = new ResizeObserver(update);
       ro.observe(el);
       return () => {
+        window.clearTimeout(delayedTimer);
         window.cancelAnimationFrame(restoreFrame);
+        unsubFs();
         ro.disconnect();
       };
     }, [
       pdfDoc,
+      numPages,
       readerSettings.pdfMode,
       captureContinuousScrollAnchor,
       lockProgrammaticScroll,
@@ -1170,9 +1204,10 @@ export const PdfReaderView = React.memo(
         clearPulse();
         clearSelection();
         const clamped = Math.max(1, Math.min(numPages, pageNum));
-        if (clamped !== currentPage && readerSettings.pdfMode === 'single') {
-          triggerTurn(clamped > currentPage ? 'next' : 'prev');
+        if (clamped !== currentPageRef.current && readerSettings.pdfMode === 'single') {
+          triggerTurn(clamped > currentPageRef.current ? 'next' : 'prev');
         }
+        currentPageRef.current = clamped;
         setCurrentPage(clamped);
         scrollAnchorRef.current = { page: clamped, offsetRatio: 0 };
         if (readerSettings.pdfMode === 'continuous') {
@@ -1196,6 +1231,7 @@ export const PdfReaderView = React.memo(
         triggerTurn,
       ]
     );
+    goToPageRef.current = goToPage;
 
     useImperativeHandle(
       ref,
@@ -1338,29 +1374,17 @@ export const PdfReaderView = React.memo(
                 e.pointerType,
                 sel
               );
-              swipeTrackerRef.current.recordStart(
-                e.clientX,
-                e.clientY,
-                e.pointerType,
-                e.target,
-                sel
-              );
+              swipeCtrlRef.current.onPointerDown(e);
             }}
-            onPointerUp={(e) => {
-              const el = containerRef.current;
-              const noHorizPan = !el || el.scrollWidth <= el.clientWidth + 6;
-              const dir = swipeTrackerRef.current.consumeSwipe(
-                e.clientX,
-                e.clientY,
-                window.getSelection(),
-                isSingleMode && noHorizPan
-              );
-              if (dir) {
-                goToPage(dir === 'next' ? currentPage + 1 : currentPage - 1);
-              }
-            }}
-            onPointerCancel={() => swipeTrackerRef.current.reset()}
+            onPointerMove={(e) => swipeCtrlRef.current.onPointerMove(e)}
+            onPointerUp={(e) => swipeCtrlRef.current.onPointerUp(e)}
+            onPointerCancel={() => swipeCtrlRef.current.onPointerCancel()}
+            onTouchStart={(e) => swipeCtrlRef.current.onTouchStart(e)}
+            onTouchMove={(e) => swipeCtrlRef.current.onTouchMove(e)}
+            onTouchEnd={(e) => swipeCtrlRef.current.onTouchEnd(e)}
+            onTouchCancel={() => swipeCtrlRef.current.onTouchCancel()}
             onClick={(e) => {
+              if (swipeCtrlRef.current.wasRecentSwipe()) return;
               const { shouldToggle } = tapTrackerRef.current.consumeTap(
                 e.clientX,
                 e.clientY,
