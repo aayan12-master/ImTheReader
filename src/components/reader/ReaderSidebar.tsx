@@ -204,9 +204,11 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
           borderColor: tokens.borderColor,
         }}
         className={`reader-panel reader-sidebar rounded-2xl border shadow-2xl transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+          open ? 'pointer-events-auto' : 'pointer-events-none'
+        } ${
           entered
-            ? 'opacity-100 translate-y-0 translate-x-0 pointer-events-auto'
-            : 'opacity-0 translate-y-3 sm:translate-y-0 sm:-translate-x-4 pointer-events-none'
+            ? 'opacity-100 translate-y-0 translate-x-0'
+            : 'opacity-0 translate-y-3 sm:translate-y-0 sm:-translate-x-4'
         }`}
       >
         {/* Mobile grab handle mirroring Reading Environment sheet */}
@@ -235,12 +237,12 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
           <div data-reader-sidebar-tabs className="grid grid-cols-4 gap-1">
             {(
               [
-                ['toc', ListTree, 'Contents'],
-                ['annotations', Highlighter, 'Notes'],
-                ['bookmarks', BookmarkIcon, 'Marks'],
-                ['search', Search, 'Search'],
+                ['toc', ListTree, 'Contents', 0],
+                ['annotations', Highlighter, 'Notes', highlights.length],
+                ['bookmarks', BookmarkIcon, 'Marks', bookmarks.length],
+                ['search', Search, 'Search', 0],
               ] as const
-            ).map(([tab, Icon, label]) => {
+            ).map(([tab, Icon, label, count]) => {
               const active = activeTab === tab;
               return (
                 <button
@@ -257,6 +259,15 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">{label}</span>
+                  {count > 0 && (
+                    <span
+                      aria-hidden="true"
+                      style={{ color: tokens.accentColor }}
+                      className="text-[10px] font-semibold tabular-nums shrink-0"
+                    >
+                      {count}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -373,9 +384,9 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                             type="button"
                             onClick={() => onDeleteHighlight(hl.id)}
                             aria-label="Delete highlight"
-                            className="p-1 hover:opacity-100"
+                            className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-lg hover:bg-black/10 hover:opacity-100 shrink-0"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                           </button>
                         </div>
                       </div>
@@ -432,7 +443,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                         type="button"
                         onClick={() => onDeleteBookmark(bm.id)}
                         aria-label="Remove bookmark"
-                        className="p-1.5 opacity-60 hover:opacity-100"
+                        className="inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-lg opacity-65 hover:opacity-100 hover:bg-black/10 shrink-0"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

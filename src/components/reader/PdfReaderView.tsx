@@ -175,6 +175,9 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
+  const isMouseDraggingRef = useRef(false);
+  const lastEmittedSelKeyRef = useRef('');
+  const handleSelectionRef = useRef<() => void>(() => undefined);
   const renderChainRef = useRef<Promise<void>>(Promise.resolve());
   const cancelActiveRenderRef = useRef<(() => void) | null>(null);
   const [dims, setDims] = useState<{ width: number; height: number } | null>(
@@ -339,12 +342,16 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   ]);
 
   const handleMouseOrTouchEnd = () => {
+    isMouseDraggingRef.current = false;
     const wrapper = pageWrapperRef.current;
     const textEl = textLayerRef.current;
     textEl?.classList.remove('selecting');
     if (!wrapper || !textEl) return;
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) return;
+    if (!sel || sel.isCollapsed) {
+      lastEmittedSelKeyRef.current = '';
+      return;
+    }
     const quote = sel.toString().replace(/\s+/g, ' ').trim();
     if (quote.length < 2) return;
 
@@ -365,6 +372,11 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     }
     if (clientRects.length === 0) return;
 
+    const firstRect = clientRects[0];
+    const selKey = `${pageNumber}|${quote}|${Math.round(firstRect.left)}|${Math.round(firstRect.top)}`;
+    if (lastEmittedSelKeyRef.current === selKey) return;
+    lastEmittedSelKeyRef.current = selKey;
+
     const normalizedRects: PdfHighlightRect[] = clientRects.map((r) => {
       const clampedLeft = Math.max(wrapperRect.left, r.left);
       const clampedTop = Math.max(wrapperRect.top, r.top);
@@ -378,7 +390,6 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       };
     });
 
-    const firstRect = clientRects[0];
     onSelectText({
       draft: {
         quote,
@@ -389,6 +400,55 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       rects: normalizedRects,
     });
   };
+  handleSelectionRef.current = handleMouseOrTouchEnd;
+
+  // Support mobile touch long-press / native selection-handle adjustments that
+  // fire `selectionchange` without bubbling a `mouseup`/`touchend` on the page.
+  useEffect(() => {
+    if (!isVisible) return;
+    let timer = 0;
+    const onSelectionChange = () => {
+      window.clearTimeout(timer);
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        lastEmittedSelKeyRef.current = '';
+        return;
+      }
+      if (isMouseDraggingRef.current) return;
+      const wrapper = pageWrapperRef.current;
+      if (!wrapper || sel.rangeCount === 0) return;
+      const range = sel.getRangeAt(0);
+      if (!wrapper.contains(range.commonAncestorContainer)) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable ||
+          Boolean(active.closest('[data-reader-panel], [data-highlight-popover]')))
+      ) {
+        return;
+      }
+      timer = window.setTimeout(() => {
+        if (!isMouseDraggingRef.current) {
+          handleSelectionRef.current();
+        }
+      }, 220);
+    };
+    const onGlobalPointerUp = () => {
+      isMouseDraggingRef.current = false;
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    window.addEventListener('pointerup', onGlobalPointerUp);
+    window.addEventListener('pointercancel', onGlobalPointerUp);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      window.removeEventListener('pointerup', onGlobalPointerUp);
+      window.removeEventListener('pointercancel', onGlobalPointerUp);
+    };
+  }, [isVisible, pageNumber]);
 
   const estimatedW = Math.round(
     computePdfPageTargetWidth(containerWidth) * userScale
@@ -403,10 +463,12 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       onPointerDown={(e) => {
         pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
         if (e.pointerType !== 'touch') {
+          isMouseDraggingRef.current = true;
           textLayerRef.current?.classList.add('selecting');
         }
       }}
       onPointerCancel={() => {
+        isMouseDraggingRef.current = false;
         pointerDownPosRef.current = null;
         textLayerRef.current?.classList.remove('selecting');
       }}
@@ -972,6 +1034,7 @@ export const PdfReaderView = React.memo(
             return next;
           });
         }
+        currentPageRef.current = clamped;
         setCurrentPage(clamped);
 
         const expectedKey = `${containerWidth}|${readerSettings.pdfScale}`;
@@ -1207,6 +1270,7 @@ export const PdfReaderView = React.memo(
         if (clamped !== currentPageRef.current && readerSettings.pdfMode === 'single') {
           triggerTurn(clamped > currentPageRef.current ? 'next' : 'prev');
         }
+        currentPageRef.current = clamped;
         currentPageRef.current = clamped;
         setCurrentPage(clamped);
         scrollAnchorRef.current = { page: clamped, offsetRatio: 0 };

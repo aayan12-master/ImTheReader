@@ -29,7 +29,10 @@ import type {
   SearchMatch,
   TocItem,
 } from '../types';
-import { DUPLICATE_BOOKMARK_MESSAGE } from '../books/bookmarks';
+import {
+  DUPLICATE_BOOKMARK_MESSAGE,
+  findDuplicateBookmark,
+} from '../books/bookmarks';
 import { createVisibleReadingStopwatch } from '../books/stateHelpers';
 import { getBookFileBuffer } from '../storage/db';
 import { useLibrary } from '../context/LibraryContext';
@@ -961,10 +964,18 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       paragraphIndex: bm.location.paragraphIndex,
     };
 
-    if (book.format === 'epub' && bm.location.cfi) {
-      epubRef.current?.goToCfiOrTarget(bm.location.cfi, { kind: 'bookmark' });
-    } else if (book.format === 'pdf' && bm.location.page) {
-      pdfRef.current?.navigateToTarget(req);
+    if (book.format === 'epub') {
+      const epubTarget =
+        bm.location.cfi ||
+        toc.find((item) => item.label === bm.location.label)?.href;
+      if (epubTarget) {
+        epubRef.current?.goToCfiOrTarget(epubTarget, { kind: 'bookmark' });
+      }
+    } else if (book.format === 'pdf') {
+      pdfRef.current?.navigateToTarget({
+        ...req,
+        page: bm.location.page ?? 1,
+      });
     } else if (book.format === 'txt') {
       txtRef.current?.navigateToTarget({
         ...req,
@@ -995,10 +1006,16 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         kind: 'highlight',
         highlightId: hl.id,
       });
-    } else if (book.format === 'pdf' && hl.pageNumber) {
-      pdfRef.current?.navigateToTarget(req);
-    } else if (book.format === 'txt' && hl.chapterIndex !== undefined) {
-      txtRef.current?.navigateToTarget(req);
+    } else if (book.format === 'pdf') {
+      pdfRef.current?.navigateToTarget({
+        ...req,
+        page: hl.pageNumber ?? 1,
+      });
+    } else if (book.format === 'txt') {
+      txtRef.current?.navigateToTarget({
+        ...req,
+        chapterIndex: hl.chapterIndex ?? 0,
+      });
     }
     if (window.innerWidth < 1024) setSidebarOpen(false);
   };
@@ -1045,6 +1062,15 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
 
   const tokens = readingThemeTokens;
   const activeLocation = liveLocation ?? book?.progress;
+  const isCurrentPositionBookmarked = Boolean(
+    book &&
+      activeLocation &&
+      findDuplicateBookmark(
+        bookBookmarks,
+        { bookId: book.id, location: activeLocation },
+        book.format
+      )
+  );
 
   if (libraryLoading) {
     return (
@@ -1158,7 +1184,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
               type="button"
               onClick={() => navigate({ name: 'book', bookId: book.id })}
               aria-label="Back to book details"
-              className="inline-flex h-10 w-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-xl hover:bg-black/10 transition-colors shrink-0"
+              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-xl hover:bg-black/10 transition-colors shrink-0"
             >
               <ArrowLeft className="h-4 w-4" />
               <span className="hidden md:inline text-xs font-medium">
@@ -1178,7 +1204,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                     ? tokens.surfaceElevated
                     : 'transparent',
               }}
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors shrink-0"
+              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors shrink-0"
             >
               <ListTree className="h-4 w-4" />
             </button>
@@ -1209,7 +1235,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                     ? tokens.surfaceElevated
                     : 'transparent',
               }}
-              className="hidden min-[430px]:inline-flex h-10 w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className="hidden min-[430px]:inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
             >
               <Search className="h-4 w-4" />
             </button>
@@ -1226,7 +1252,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                     ? tokens.surfaceElevated
                     : 'transparent',
               }}
-              className="hidden min-[430px]:inline-flex h-10 w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className="hidden min-[350px]:inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
             >
               <Highlighter className="h-4 w-4" />
             </button>
@@ -1235,9 +1261,19 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
               type="button"
               onClick={() => void handleAddBookmark()}
               aria-label="Bookmark current location"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              aria-pressed={isCurrentPositionBookmarked}
+              style={{
+                color: isCurrentPositionBookmarked
+                  ? tokens.accentColor
+                  : undefined,
+              }}
+              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
             >
-              <BookmarkIcon className="h-4 w-4" />
+              <BookmarkIcon
+                className={`h-4 w-4 ${
+                  isCurrentPositionBookmarked ? 'fill-current' : ''
+                }`}
+              />
             </button>
 
             <button
@@ -1255,7 +1291,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                   ? tokens.surfaceElevated
                   : 'transparent',
               }}
-              className="inline-flex h-10 w-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1 rounded-xl hover:bg-black/10 transition-colors"
+              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1 rounded-xl hover:bg-black/10 transition-colors"
             >
               <Type className="h-4 w-4" />
               <span className="hidden sm:inline text-xs font-medium">Aa</span>
@@ -1274,7 +1310,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                   ? 'Exit immersive mode (T toggles toolbars)'
                   : 'Immersive fullscreen mode (T toggles toolbars)'
               }
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
             >
               {ui.immersive || isNativeFullscreen ? (
                 <Minimize2 className="h-4 w-4" />

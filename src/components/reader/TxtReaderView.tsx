@@ -331,6 +331,9 @@ export const TxtReaderView = React.memo(
     const isPaginatingRef = useRef(readerSettings.epubFlow === 'paginated');
     const pulseTimerRef = useRef<number | undefined>(undefined);
     const scrollRafRef = useRef(0);
+    const isMouseDraggingRef = useRef(false);
+    const lastEmittedSelKeyRef = useRef('');
+    const handleSelectionEndRef = useRef<() => void>(() => undefined);
 
     const chapter = parsed.chapters[chapterIndex] ?? parsed.chapters[0];
     const paragraphMetas = useMemo(
@@ -394,6 +397,8 @@ export const TxtReaderView = React.memo(
           if (readerSettings.epubFlow === 'paginated') {
             isPaginatingRef.current = true;
           }
+          chapterIndexRef.current = clampedChap;
+          pageIndexRef.current = 0;
           anchorCharOffsetRef.current = req.charOffset;
           setChapterIndex(clampedChap);
           setPageIndex(0);
@@ -403,6 +408,7 @@ export const TxtReaderView = React.memo(
             if (foundPage >= 0) {
               pendingOffsetRef.current = undefined;
               anchorCharOffsetRef.current = req.charOffset;
+              pageIndexRef.current = foundPage;
               setPageIndex(foundPage);
             }
             setArrivalTick((t) => t + 1);
@@ -1085,6 +1091,7 @@ export const TxtReaderView = React.memo(
     ]);
 
     const clearSelection = useCallback(() => {
+      lastEmittedSelKeyRef.current = '';
       window.getSelection()?.removeAllRanges();
     }, []);
 
@@ -1217,8 +1224,12 @@ export const TxtReaderView = React.memo(
     );
 
     const handleSelectionEnd = () => {
+      isMouseDraggingRef.current = false;
       const sel = window.getSelection();
-      if (!sel || sel.isCollapsed) return;
+      if (!sel || sel.isCollapsed) {
+        lastEmittedSelKeyRef.current = '';
+        return;
+      }
       const quote = sel.toString().replace(/\s+/g, ' ').trim();
       if (quote.length < 2) return;
 
@@ -1259,6 +1270,10 @@ export const TxtReaderView = React.memo(
 
       if (endOffset <= startOffset) return;
 
+      const selKey = `${chapterIndex}|${startOffset}|${endOffset}|${quote}`;
+      if (lastEmittedSelKeyRef.current === selKey) return;
+      lastEmittedSelKeyRef.current = selKey;
+
       const rect = range.getBoundingClientRect();
       onSelectText({
         draft: {
@@ -1280,6 +1295,53 @@ export const TxtReaderView = React.memo(
         ),
       });
     };
+    handleSelectionEndRef.current = handleSelectionEnd;
+
+    // Detect touch long-press and handle-drag selection changes cleanly
+    useEffect(() => {
+      let timer = 0;
+      const onSelectionChange = () => {
+        window.clearTimeout(timer);
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) {
+          lastEmittedSelKeyRef.current = '';
+          return;
+        }
+        if (isMouseDraggingRef.current) return;
+        const content = contentRef.current;
+        if (!content || sel.rangeCount === 0) return;
+        const range = sel.getRangeAt(0);
+        if (!content.contains(range.commonAncestorContainer)) return;
+        const active = document.activeElement as HTMLElement | null;
+        if (
+          active &&
+          (active.tagName === 'INPUT' ||
+            active.tagName === 'TEXTAREA' ||
+            active.tagName === 'SELECT' ||
+            active.isContentEditable ||
+            Boolean(active.closest('[data-reader-panel], [data-highlight-popover]')))
+        ) {
+          return;
+        }
+        timer = window.setTimeout(() => {
+          if (!isMouseDraggingRef.current) {
+            handleSelectionEndRef.current();
+          }
+        }, 220);
+      };
+      const onGlobalPointerUp = () => {
+        isMouseDraggingRef.current = false;
+      };
+      document.addEventListener('selectionchange', onSelectionChange);
+      window.addEventListener('pointerup', onGlobalPointerUp);
+      window.addEventListener('pointercancel', onGlobalPointerUp);
+      return () => {
+        window.clearTimeout(timer);
+        document.removeEventListener('selectionchange', onSelectionChange);
+        window.removeEventListener('pointerup', onGlobalPointerUp);
+        window.removeEventListener('pointercancel', onGlobalPointerUp);
+      };
+    }, []);
 
     const chapterHighlights = useMemo(
       () => highlights.filter((h) => h.chapterIndex === chapterIndex),
@@ -1386,11 +1448,17 @@ export const TxtReaderView = React.memo(
                 e.pointerType,
                 sel
               );
+              if (e.pointerType !== 'touch') {
+                isMouseDraggingRef.current = true;
+              }
               swipeCtrlRef.current.onPointerDown(e);
             }}
             onPointerMove={(e) => swipeCtrlRef.current.onPointerMove(e)}
             onPointerUp={(e) => swipeCtrlRef.current.onPointerUp(e)}
-            onPointerCancel={() => swipeCtrlRef.current.onPointerCancel()}
+            onPointerCancel={() => {
+              isMouseDraggingRef.current = false;
+              swipeCtrlRef.current.onPointerCancel();
+            }}
             onTouchStart={(e) => swipeCtrlRef.current.onTouchStart(e)}
             onTouchMove={(e) => swipeCtrlRef.current.onTouchMove(e)}
             onTouchEnd={(e) => {

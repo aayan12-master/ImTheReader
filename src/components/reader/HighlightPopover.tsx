@@ -55,8 +55,16 @@ export const HighlightPopover = React.forwardRef<
     [forwardedRef]
   );
 
+  const prevDraftIdentityRef = React.useRef<string | null>(null);
+
   useEffect(() => {
-    if (!draft) return;
+    if (!draft) {
+      prevDraftIdentityRef.current = null;
+      return;
+    }
+    const nextIdentity = `${draft.existingHighlightId ?? ''}|${draft.quote}`;
+    if (prevDraftIdentityRef.current === nextIdentity) return;
+    prevDraftIdentityRef.current = nextIdentity;
     setColor(draft.initialColor ?? 'terracotta');
     setNote(draft.initialNote ?? '');
     setShowNoteInput(Boolean(draft.initialNote));

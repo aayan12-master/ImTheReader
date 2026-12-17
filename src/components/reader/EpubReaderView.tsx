@@ -287,6 +287,10 @@ export const EpubReaderView = React.memo(
     const lastHandledJumpKeyRef = useRef<string | undefined>(undefined);
     const isRealigningRef = useRef(false);
     const pendingAnchorCfiRef = useRef<string | undefined>(undefined);
+    const pendingReadyNavRef = useRef<{
+      target: string;
+      kind: 'bookmark' | 'highlight' | 'toc' | 'search';
+    } | null>(null);
     const lastAppliedKeyRef = useRef<string | null>(null);
     const lastObservedSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
     const activePulseCleanupRef = useRef<(() => void) | null>(null);
@@ -474,10 +478,35 @@ export const EpubReaderView = React.memo(
         const currentIsDark = tokensRef.current.isDark;
         let didMutate = false;
 
+        const currentViews = getRenditionViews(rendition);
+        const safeRemoveAnnotation = (cfiRange: string) => {
+          if (currentViews.length > 0) {
+            rendition.annotations.remove(cfiRange, 'highlight');
+            return;
+          }
+          const annMgr = rendition.annotations as unknown as {
+            _annotations?: Record<string, { sectionIndex?: number }>;
+            _annotationsBySectionIndex?: Record<number, string[]>;
+          };
+          const hash = encodeURI(`${cfiRange}highlight`);
+          const entry = annMgr?._annotations?.[hash];
+          if (entry) {
+            const secIdx = entry.sectionIndex;
+            if (
+              secIdx !== undefined &&
+              Array.isArray(annMgr._annotationsBySectionIndex?.[secIdx])
+            ) {
+              annMgr._annotationsBySectionIndex[secIdx] =
+                annMgr._annotationsBySectionIndex[secIdx].filter((h) => h !== hash);
+            }
+            delete annMgr._annotations![hash];
+          }
+        };
+
         if (forceRebuild) {
           for (const [, meta] of Array.from(currentMap.entries())) {
             try {
-              rendition.annotations.remove(meta.cfi, 'highlight');
+              safeRemoveAnnotation(meta.cfi);
               didMutate = true;
             } catch {
               // Ignore
@@ -494,7 +523,7 @@ export const EpubReaderView = React.memo(
               meta.isDark !== currentIsDark
             ) {
               try {
-                rendition.annotations.remove(meta.cfi, 'highlight');
+                safeRemoveAnnotation(meta.cfi);
                 didMutate = true;
               } catch {
                 // Ignore
@@ -753,7 +782,11 @@ export const EpubReaderView = React.memo(
       ) => {
         const rendition = renditionRef.current;
         const container = containerRef.current;
-        if (!rendition || !container) return;
+        if (!rendition || !container) {
+          pendingReadyNavRef.current = { target, kind };
+          return;
+        }
+        pendingReadyNavRef.current = null;
 
         const navRev = ++navRevisionRef.current;
         isRealigningRef.current = false;
@@ -1388,7 +1421,21 @@ export const EpubReaderView = React.memo(
           setReady(true);
           syncHighlightsOnRendition(rendition);
 
-          if (jumpOnInit?.cfi && initNavRev === navRevisionRef.current) {
+          const readyJump = pendingReadyNavRef.current;
+          pendingReadyNavRef.current = null;
+          if (readyJump) {
+            const queuedNavRev = ++navRevisionRef.current;
+            await rendition.display(readyJump.target);
+            if (!cancelled) {
+              await arriveAtTarget(
+                rendition,
+                container,
+                readyJump.target,
+                readyJump.kind,
+                queuedNavRev
+              );
+            }
+          } else if (jumpOnInit?.cfi && initNavRev === navRevisionRef.current) {
             void arriveAtTarget(
               rendition,
               container,
@@ -1396,6 +1443,26 @@ export const EpubReaderView = React.memo(
               jumpOnInit.kind,
               initNavRev
             );
+          } else if (!latestCfiRef.current) {
+            const curLoc = rendition.currentLocation?.() as unknown as {
+              start?: { cfi?: string; href?: string; percentage?: number };
+            };
+            const curCfi = curLoc?.start?.cfi;
+            if (curCfi) {
+              latestCfiRef.current = curCfi;
+              const label =
+                findMatchingChapterLabel(tocRef.current, curLoc?.start?.href) ??
+                latestLabelRef.current;
+              latestLabelRef.current = label;
+              onLocationChange(
+                {
+                  cfi: curCfi,
+                  percentage: latestPercentageRef.current,
+                  label,
+                },
+                curLoc?.start?.href
+              );
+            }
           }
 
           // Generate locations if missing or invalid cache, and recompute initial %
