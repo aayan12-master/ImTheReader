@@ -71,6 +71,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
 }) => {
   const [mounted, setMounted] = useState(open);
   const [entered, setEntered] = useState(open);
+  const asideRef = React.useRef<HTMLElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<SearchMatch[]>([]);
@@ -117,6 +118,13 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
       };
     }
 
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      asideRef.current?.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
     setEntered(false);
     const delay = prefersReducedMotion ? 0 : 210;
     const timer = window.setTimeout(() => {
@@ -186,18 +194,23 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
               borderLeftWidth: '3px',
               borderLeftStyle: 'solid',
               borderLeftColor: isCurrent ? tokens.accentColor : 'transparent',
+              touchAction: 'manipulation',
             }}
             className={`w-full text-left rounded-lg py-2 pr-3 min-h-[44px] sm:min-h-0 text-sm transition-colors flex items-center justify-between gap-2 ${
               tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/5'
             }`}
           >
-            <span className={`truncate ${isCurrent ? 'font-semibold' : ''}`}>
+            <span
+              className={`truncate pointer-events-none ${
+                isCurrent ? 'font-semibold' : ''
+              }`}
+            >
               {item.label}
             </span>
             {item.page && (
               <span
                 style={{ color: tokens.secondaryText }}
-                className="text-[11px] tabular-nums shrink-0"
+                className="text-[11px] tabular-nums shrink-0 pointer-events-none"
               >
                 p.{item.page}
               </span>
@@ -225,6 +238,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
       className="absolute inset-0 z-40 pointer-events-none flex justify-center items-end sm:justify-start sm:items-start px-3 sm:px-5"
     >
       <aside
+        ref={asideRef}
         data-reader-panel
         role="dialog"
         aria-modal="false"
@@ -232,6 +246,8 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
         aria-hidden={!open}
         inert={!open}
         onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
         style={{
           backgroundColor: tokens.toolbarBg,
           color: tokens.primaryText,

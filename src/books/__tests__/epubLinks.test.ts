@@ -5,6 +5,7 @@ import {
   popNavHistory,
   pushNavHistory,
   resolveEpubInternalHref,
+  resolveEpubTocHref,
   type EpubNavHistoryEntry,
 } from '../epubLinks';
 
@@ -136,5 +137,26 @@ describe('epubLinks — classification, relative resolution, and history stack',
     expect(deep).toHaveLength(MAX_NAV_HISTORY_DEPTH);
     expect(deep[0].id).toBe('e-10');
     expect(deep[deep.length - 1].id).toBe(`e-${MAX_NAV_HISTORY_DEPTH + 9}`);
+  });
+
+  it('normalizes TOC hrefs relative to nested nav/ncx directories and OPF spine', () => {
+    const spineHrefs = [
+      'Text/chapter%201.xhtml',
+      'Text/chapter%2010.xhtml',
+    ];
+    expect(
+      resolveEpubTocHref('../Text/chapter%2010.xhtml#sub-10', 'toc/nav.xhtml', spineHrefs)
+    ).toBe('Text/chapter%2010.xhtml#sub-10');
+    expect(
+      resolveEpubTocHref('Text/chapter 1.xhtml', 'toc/nav.xhtml', spineHrefs)
+    ).toBe('Text/chapter%201.xhtml');
+    expect(resolveEpubTocHref('   ', 'toc/nav.xhtml', spineHrefs)).toBe('');
+    expect(
+      resolveEpubTocHref('https://example.org/help', 'toc/nav.xhtml', spineHrefs)
+    ).toBe('https://example.org/help');
+    // Bare #fragment when nav.xhtml is not in spineHrefs must stay #fragment (not toc/nav.xhtml#sec-1)
+    expect(resolveEpubTocHref('#sec-1', 'toc/nav.xhtml', spineHrefs)).toBe(
+      '#sec-1'
+    );
   });
 });

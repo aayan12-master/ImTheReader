@@ -46,7 +46,7 @@ import type { SelectionDraft } from './HighlightPopover';
 export interface TxtReaderHandle {
   prev: () => void;
   next: () => void;
-  goToChapter: (chapterIndex: number, charOffset?: number) => void;
+  goToChapter: (chapterIndex: number, charOffset?: number) => boolean;
   navigateToTarget: (req: ReaderNavigationRequest) => void;
   clearSelection: () => void;
   getSelectionCoords?: () => { x: number; y: number; bottom?: number } | null;
@@ -1297,6 +1297,9 @@ export const TxtReaderView = React.memo(
         prev: goPrev,
         next: goNext,
         goToChapter: (idx: number, charOffset?: number) => {
+          if (!Number.isFinite(idx) || parsed.chapters.length === 0) {
+            return false;
+          }
           clearSelection();
           startNavigation({
             requestKey: `toc-${idx}-${charOffset ?? ''}-${Date.now()}`,
@@ -1304,6 +1307,7 @@ export const TxtReaderView = React.memo(
             chapterIndex: idx,
             charOffset,
           });
+          return true;
         },
         navigateToTarget: (req: ReaderNavigationRequest) => {
           clearSelection();

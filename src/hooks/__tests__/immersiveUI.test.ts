@@ -189,6 +189,19 @@ describe('Immersive Reader UI Reducer', () => {
         keepBottom: false,
       })
     ).toEqual(whilePopup);
+
+    const hiddenImmersive: ReadingUIState = {
+      ...baseImmersive,
+      topVisible: false,
+      bottomVisible: false,
+    };
+    const openedSidebar = readingUIReducer(hiddenImmersive, {
+      type: 'SET_POPUP_OPEN',
+      open: true,
+      keepTop: true,
+    });
+    expect(openedSidebar.popupOpen).toBe(true);
+    expect(openedSidebar.topVisible).toBe(true);
   });
 });
 

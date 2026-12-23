@@ -211,6 +211,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   } | null>(null);
   const committedInitialLocBookIdRef = useRef<string | null>(null);
   const navCounterRef = useRef(0);
+  const tocNavSeqRef = useRef(0);
   const dismissedPopoverThisTapRef = useRef(false);
   const dismissTapResetTimerRef = useRef<number | undefined>(undefined);
   const enteredNativeFsRef = useRef(false);
@@ -1152,13 +1153,28 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const handleSelectToc = (item: TocItem) => {
     if (!book) return;
     dismissSelectionDraft();
+    const seq = ++tocNavSeqRef.current;
+
     if (book.format === 'epub' && item.href) {
-      epubRef.current?.goToCfiOrTarget(item.href, { kind: 'toc' });
-    } else if (book.format === 'txt' && item.chapterIndex !== undefined) {
-      txtRef.current?.goToChapter(item.chapterIndex);
+      const handle = epubRef.current;
+      if (!handle) return;
+      const closeAfterDisplay = () => {
+        if (tocNavSeqRef.current === seq && window.innerWidth < 1024) {
+          setSidebarOpen(false);
+        }
+      };
+      void handle.goToCfiOrTarget(item.href, {
+        kind: 'toc',
+        onDisplayed: closeAfterDisplay,
+      });
+      return;
     }
-    if (window.innerWidth < 1024) {
-      setSidebarOpen(false);
+
+    if (book.format === 'txt' && item.chapterIndex !== undefined) {
+      const didNavigate = txtRef.current?.goToChapter(item.chapterIndex) ?? false;
+      if (didNavigate && window.innerWidth < 1024) {
+        setSidebarOpen(false);
+      }
     }
   };
 

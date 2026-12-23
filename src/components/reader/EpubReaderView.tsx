@@ -33,6 +33,7 @@ import {
   classifyEpubLinkHref,
   findFragmentTargetElement,
   resolveEpubInternalHref,
+  resolveEpubTocHref,
   type EpubNavHistoryEntry,
 } from '../../books/epubLinks';
 import {
@@ -41,6 +42,7 @@ import {
   createUnifiedSwipeController,
   extractTextNodeClientRects,
   isPointInsideActiveSelection,
+  subscribeBrowserFullscreenChange,
   subscribeFullscreenAndOrientationChange,
   trimRangeEdges,
   type PageTurnDirection,
@@ -56,8 +58,9 @@ export interface ReaderEngineHandle {
     options?: {
       kind?: 'bookmark' | 'highlight' | 'toc' | 'search' | 'link' | 'return';
       highlightId?: string;
+      onDisplayed?: () => void;
     }
-  ) => void;
+  ) => Promise<boolean>;
   clearSelection: () => void;
   getSelectionCoords?: () => { x: number; y: number; bottom?: number } | null;
   search: (query: string) => Promise<SearchMatch[]>;
@@ -175,16 +178,38 @@ function collectFontFaceCss(): string {
   return assembled;
 }
 
-function flattenNavItems(items: NavItem[], level = 0): TocItem[] {
-  return items.map((item, idx) => ({
-    id: item.id || `${level}-${idx}-${item.href}`,
-    label: item.label.trim() || 'Untitled Section',
-    href: item.href,
-    level,
-    children: item.subitems?.length
-      ? flattenNavItems(item.subitems, level + 1)
-      : undefined,
-  }));
+function flattenNavItems(
+  items: NavItem[],
+  level = 0,
+  navBaseHref?: string,
+  spineHrefs: string[] = []
+): TocItem[] {
+  return items.map((item, idx) => {
+    const resolvedHref = resolveEpubTocHref(
+      item.href,
+      navBaseHref,
+      spineHrefs
+    );
+    return {
+      id: `${item.id || `toc-${level}`}-${level}-${idx}`,
+      label: item.label.trim() || 'Untitled Section',
+      href: resolvedHref || undefined,
+      level,
+      children: item.subitems?.length
+        ? flattenNavItems(item.subitems, level + 1, navBaseHref, spineHrefs)
+        : undefined,
+    };
+  });
+}
+
+function normalizeEpubHref(raw?: string): string {
+  if (!raw) return '';
+  const noFrag = raw.split('#')[0].replace(/^\/+/, '');
+  try {
+    return decodeURIComponent(noFrag);
+  } catch {
+    return noFrag;
+  }
 }
 
 function findMatchingChapterLabel(
@@ -192,12 +217,16 @@ function findMatchingChapterLabel(
   href?: string
 ): string | undefined {
   if (!href) return undefined;
-  const cleanHref = href.split('#')[0];
+  const cleanHref = normalizeEpubHref(href);
   for (const item of toc) {
-    const itemClean = item.href?.split('#')[0];
+    const itemClean = normalizeEpubHref(item.href);
     if (
       itemClean &&
-      (cleanHref.endsWith(itemClean) || itemClean.endsWith(cleanHref))
+      (cleanHref === itemClean ||
+        cleanHref.endsWith(`/${itemClean}`) ||
+        itemClean.endsWith(`/${cleanHref}`) ||
+        cleanHref.endsWith(itemClean) ||
+        itemClean.endsWith(cleanHref))
     ) {
       return item.label;
     }
@@ -209,10 +238,103 @@ function findMatchingChapterLabel(
   return undefined;
 }
 
+function resolveTargetInSpine(
+  book: Book | null,
+  rawTarget: string,
+  fallbackHref?: string
+): string | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || !book) return null;
+
+  const spine = book.spine as unknown as {
+    get?: (t?: string | number) => { href?: string; idref?: string } | null;
+    spineItems?: Array<{ href?: string; idref?: string; canonical?: string }>;
+  };
+  if (typeof spine.get !== 'function') return trimmed;
+
+  if (trimmed.startsWith('epubcfi(')) {
+    return spine.get(trimmed) ? trimmed : null;
+  }
+
+  const hashIdx = trimmed.indexOf('#');
+  const rawPathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const pathNoQuery = rawPathPart.split('?')[0];
+  const fragSuffix = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
+  const cleanedTarget = `${pathNoQuery}${fragSuffix}`;
+
+  if (!pathNoQuery) {
+    const sec = fallbackHref ? spine.get(fallbackHref) : null;
+    return sec?.href ? `${sec.href}${fragSuffix}` : fallbackHref ? cleanedTarget : null;
+  }
+
+  if (spine.get(pathNoQuery)) {
+    return cleanedTarget;
+  }
+
+  try {
+    const decodedPath = decodeURIComponent(pathNoQuery);
+    if (decodedPath !== pathNoQuery && spine.get(decodedPath)) {
+      return `${decodedPath}${fragSuffix}`;
+    }
+    const decodedUri = decodeURI(pathNoQuery);
+    if (decodedUri !== pathNoQuery && spine.get(decodedUri)) {
+      return `${decodedUri}${fragSuffix}`;
+    }
+  } catch {
+    // Ignore malformed URI sequences
+  }
+
+  const spineItems = spine.spineItems ?? [];
+  const spineHrefs = spineItems
+    .map((s) => s.href)
+    .filter((h): h is string => Boolean(h));
+
+  const resolved =
+    resolveEpubInternalHref(cleanedTarget, fallbackHref, spineHrefs) ??
+    resolveEpubInternalHref(cleanedTarget, undefined, spineHrefs);
+  if (resolved && spine.get(resolved.spineHref)) {
+    return resolved.displayTarget;
+  }
+
+  // Fallback: match case-insensitively or by section canonical/idref for non-standard EPUB TOCs
+  const normTarget = normalizeEpubHref(pathNoQuery).toLowerCase();
+  if (normTarget) {
+    const ciMatches = spineItems.filter((item) => {
+      const h = normalizeEpubHref(item.href).toLowerCase();
+      const c = normalizeEpubHref(item.canonical).toLowerCase();
+      return (
+        h === normTarget ||
+        h.endsWith(`/${normTarget}`) ||
+        normTarget.endsWith(`/${h}`) ||
+        (c !== '' && (c === normTarget || c.endsWith(`/${normTarget}`))) ||
+        (item.idref !== undefined && item.idref.toLowerCase() === normTarget)
+      );
+    });
+    if (ciMatches.length === 1 && ciMatches[0].href) {
+      return `${ciMatches[0].href}${fragSuffix}`;
+    }
+  }
+
+  try {
+    const rel = book.path?.relative?.(pathNoQuery);
+    if (rel && spine.get(rel)) {
+      return `${rel}${fragSuffix}`;
+    }
+  } catch {
+    // Ignore
+  }
+
+  return null;
+}
+
 function expandCfiDisplayRange(doc: Document, rawRange: Range): Range {
   if (!rawRange.collapsed) return rawRange;
 
-  const tryCreateSpan = (textNode: Text, start: number, end: number): Range | null => {
+  const tryCreateSpan = (
+    textNode: Text,
+    start: number,
+    end: number
+  ): Range | null => {
     const s = Math.max(0, Math.min(textNode.length, start));
     const e = Math.max(0, Math.min(textNode.length, end));
     if (e <= s || !textNode.textContent?.slice(s, e).trim()) return null;
@@ -229,26 +351,119 @@ function expandCfiDisplayRange(doc: Document, rawRange: Range): Range {
     if (forward) return forward;
     const backward = tryCreateSpan(textNode, offset - 70, offset);
     if (backward) return backward;
+    // Scan immediately following text nodes starting AT rawRange (never reset to container start!)
+    if (doc.body) {
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+      walker.currentNode = textNode;
+      let next = walker.nextNode() as Text | null;
+      while (next) {
+        if (next.textContent && next.textContent.trim().length > 0) {
+          const lead =
+            next.textContent.length - next.textContent.trimStart().length;
+          const span = tryCreateSpan(next, lead, lead + 90);
+          if (span) return span;
+        }
+        next = walker.nextNode() as Text | null;
+      }
+    }
+    return rawRange;
   }
 
-  const anchorEl =
-    rawRange.startContainer.nodeType === Node.ELEMENT_NODE
-      ? (rawRange.startContainer as Element)
-      : rawRange.startContainer.parentElement ?? doc.body;
-  if (anchorEl) {
-    const walker = doc.createTreeWalker(anchorEl, NodeFilter.SHOW_TEXT);
-    let node = walker.nextNode() as Text | null;
-    while (node) {
-      if (node.textContent && node.textContent.trim().length > 0) {
-        const leadingWs = node.textContent.length - node.textContent.trimStart().length;
-        const span = tryCreateSpan(node, leadingWs, leadingWs + 90);
-        if (span) return span;
+  if (rawRange.startContainer.nodeType === Node.ELEMENT_NODE) {
+    const el = rawRange.startContainer as Element;
+    const childAtOffset = el.childNodes[rawRange.startOffset] ?? el;
+    const isHugeContainer =
+      childAtOffset === doc.body ||
+      childAtOffset === doc.documentElement ||
+      (childAtOffset instanceof Element &&
+        /^(HTML|BODY|MAIN|ARTICLE|SECTION)$/i.test(childAtOffset.tagName));
+    if (!isHugeContainer && doc.body) {
+      const walker = doc.createTreeWalker(childAtOffset, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode() as Text | null;
+      while (node) {
+        if (node.textContent && node.textContent.trim().length > 0) {
+          const lead =
+            node.textContent.length - node.textContent.trimStart().length;
+          const span = tryCreateSpan(node, lead, lead + 90);
+          if (span) return span;
+        }
+        node = walker.nextNode() as Text | null;
       }
-      node = walker.nextNode() as Text | null;
     }
   }
 
   return rawRange;
+}
+
+/**
+ * Finds a live CFI from the first visible non-whitespace text node inside the active view.
+ */
+function findFirstVisibleTextCfiInView(
+  view: InternalEpubView,
+  epubScroller: HTMLElement | null,
+  container: HTMLElement,
+  isPaginatedFlow: boolean
+): string | undefined {
+  const contents = view.contents;
+  const doc = contents?.document;
+  if (!contents || !doc?.body) return undefined;
+
+  const scrollerRect =
+    epubScroller?.getBoundingClientRect() ?? container.getBoundingClientRect();
+  const iframeRect = view.iframe?.getBoundingClientRect();
+  if (!iframeRect) return undefined;
+
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode() as Text | null;
+  while (node) {
+    const text = node.textContent ?? '';
+    if (text.trim().length > 0) {
+      const r = doc.createRange();
+      const lead = text.length - text.trimStart().length;
+      const end = Math.min(text.length, lead + 24);
+      if (end > lead) {
+        r.setStart(node, lead);
+        r.setEnd(node, end);
+        const rects = Array.from(r.getClientRects()).filter(
+          (rc) => rc.width > 0.5 && rc.height > 0.5
+        );
+        for (const rect of rects) {
+          if (isPaginatedFlow) {
+            const viewX = iframeRect.left + rect.left;
+            if (
+              viewX + rect.width > scrollerRect.left + 2 &&
+              viewX < scrollerRect.right - 2
+            ) {
+              try {
+                const wordEnd = Math.min(text.length, lead + 1);
+                r.setEnd(node, wordEnd);
+                return contents.cfiFromRange(r);
+              } catch {
+                // Continue
+              }
+            }
+          } else {
+            const viewY = iframeRect.top + rect.top;
+            if (
+              viewY + rect.height > scrollerRect.top + 4 &&
+              viewY < scrollerRect.bottom - 4
+            ) {
+              try {
+                const wordEnd = Math.min(text.length, lead + 1);
+                r.setEnd(node, wordEnd);
+                return contents.cfiFromRange(r);
+              } catch {
+                // Continue
+              }
+            }
+          }
+        }
+      }
+    }
+    node = walker.nextNode() as Text | null;
+  }
+
+  return undefined;
 }
 
 function getRenditionViews(rendition: Rendition): InternalEpubView[] {
@@ -279,6 +494,75 @@ function findMatchingEpubView(
     // Non-CFI target (e.g. href)
   }
   return views[0];
+}
+
+/**
+ * Synchronizes an existing rendition manager stage and active views in place to new container dimensions.
+ */
+function applyRenditionStageDimensions(
+  rendition: Rendition,
+  width: number,
+  height: number,
+  viewsToResize: InternalEpubView[] = []
+): boolean {
+  const manager = (
+    rendition as unknown as {
+      manager?: {
+        _stageSize?: { width: number; height: number };
+        _bounds?: DOMRect | { width: number; height: number };
+        stage?: {
+          size: (w?: number, h?: number) => { width: number; height: number };
+          settings?: { width?: number | string; height?: number | string };
+        };
+        settings?: { gap?: number };
+        viewSettings?: { width: number; height: number };
+        updateLayout?: () => void;
+        bounds?: () => DOMRect | { width: number; height: number };
+        views?: { show?: () => void };
+      };
+    }
+  ).manager;
+  if (!manager?.stage || typeof manager.updateLayout !== 'function') {
+    return false;
+  }
+
+  const rendSettings = (
+    rendition as unknown as {
+      settings?: { width?: number; height?: number; gap?: number };
+    }
+  ).settings;
+  const nextGap = width < 640 ? 16 : 32;
+  if (rendSettings) {
+    rendSettings.width = width;
+    rendSettings.height = height;
+    rendSettings.gap = nextGap;
+  }
+  if (manager.stage.settings) {
+    manager.stage.settings.width = width;
+    manager.stage.settings.height = height;
+  }
+  const stageSize = manager.stage.size(width, height);
+  manager._stageSize = stageSize;
+  if (manager.bounds) {
+    manager._bounds = manager.bounds();
+  }
+  if (manager.settings) {
+    manager.settings.gap = nextGap;
+  }
+  if (manager.viewSettings) {
+    manager.viewSettings.width = stageSize.width;
+    manager.viewSettings.height = stageSize.height;
+  }
+  viewsToResize.forEach((v) => {
+    if (v.contents && v.iframe) {
+      v.size?.(stageSize.width, stageSize.height);
+    }
+  });
+  manager.updateLayout();
+  if (viewsToResize.length > 0) {
+    manager.views?.show?.();
+  }
+  return true;
 }
 
 export const EpubReaderView = React.memo(
@@ -343,6 +627,8 @@ export const EpubReaderView = React.memo(
     } | null>(null);
     const lastAppliedKeyRef = useRef<string | null>(null);
     const lastObservedSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+    const realignTimerRef = useRef<number | undefined>(undefined);
+    const lastEmittedLocKeyRef = useRef<string>('');
     const activePulseCleanupRef = useRef<(() => void) | null>(null);
     const highlightsRef = useRef<Highlight[]>(highlights);
     highlightsRef.current = highlights;
@@ -377,6 +663,51 @@ export const EpubReaderView = React.memo(
     const isPointerSelectingRef = useRef(false);
     const pendingTurnDirRef = useRef<PageTurnDirection | null>(null);
     const isPaginated = readerSettings.epubFlow === 'paginated';
+    const cancelScheduledRealign = useCallback(() => {
+      window.clearTimeout(realignTimerRef.current);
+      realignTimerRef.current = undefined;
+      layoutRevisionRef.current += 1;
+    }, []);
+
+    const captureLiveVisibleCfi = useCallback(
+      (rendition: Rendition, container: HTMLElement): string | undefined => {
+        const views = getRenditionViews(rendition);
+        const primaryView = views[0];
+        if (!isRealigningRef.current) {
+          try {
+            const cur = rendition.currentLocation?.() as unknown as {
+              start?: { cfi?: string; index?: number };
+            };
+            const curCfi = cur?.start?.cfi;
+            if (
+              curCfi &&
+              (primaryView?.index === undefined ||
+                cur?.start?.index === undefined ||
+                cur.start.index === primaryView.index)
+            ) {
+              return curCfi;
+            }
+          } catch {
+            // Fall through to DOM visible text probe
+          }
+        }
+        if (primaryView) {
+          const epubScroller = container.querySelector(
+            '.epub-container'
+          ) as HTMLElement | null;
+          const visibleTextCfi = findFirstVisibleTextCfiInView(
+            primaryView,
+            epubScroller,
+            container,
+            settingsRef.current.epubFlow === 'paginated'
+          );
+          if (visibleTextCfi) return visibleTextCfi;
+        }
+        return latestCfiRef.current;
+      },
+      []
+    );
+
     const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isPaginated);
     const triggerTurnRef = useRef(triggerTurn);
     triggerTurnRef.current = triggerTurn;
@@ -393,6 +724,7 @@ export const EpubReaderView = React.memo(
         },
         onSwipe: (swipeDir) => {
           if (!renditionRef.current) return;
+          cancelScheduledRealign();
           navRevisionRef.current += 1;
           isRealigningRef.current = false;
           pendingAnchorCfiRef.current = undefined;
@@ -758,10 +1090,10 @@ export const EpubReaderView = React.memo(
           return;
         }
 
-        if (kind === 'toc') return;
+        if (kind === 'toc' && !target.includes('#')) return;
 
-        // Align fragment-targeted internal links (footnotes, endnotes, page references, legacy <a name>)
-        if (kind === 'link') {
+        // Align fragment-targeted internal links and sub-chapter TOC targets (footnotes, endnotes, page references, legacy <a name>)
+        if (kind === 'link' || kind === 'toc') {
           const hashIdx = target.indexOf('#');
           if (hashIdx >= 0) {
             const rawFrag = target.slice(hashIdx + 1);
@@ -1048,16 +1380,25 @@ export const EpubReaderView = React.memo(
     const navigateToTarget = useCallback(
       async (
         target: string,
-        kind: 'bookmark' | 'highlight' | 'toc' | 'search' | 'link' | 'return' = 'toc'
-      ) => {
+        kind: 'bookmark' | 'highlight' | 'toc' | 'search' | 'link' | 'return' = 'toc',
+        onDisplayed?: () => void
+      ): Promise<boolean> => {
         const rendition = renditionRef.current;
         const container = containerRef.current;
         if (!rendition || !container) {
           pendingReadyNavRef.current = { target, kind };
-          return;
+          return false;
         }
         pendingReadyNavRef.current = null;
 
+        const effectiveTarget =
+          resolveTargetInSpine(bookRef.current, target, latestHrefRef.current) ??
+          (kind === 'return' || kind === 'bookmark' || kind === 'highlight'
+            ? target
+            : null);
+        if (!effectiveTarget) return false;
+
+        cancelScheduledRealign();
         const navRev = ++navRevisionRef.current;
         isRealigningRef.current = false;
         pendingAnchorCfiRef.current = undefined;
@@ -1066,21 +1407,50 @@ export const EpubReaderView = React.memo(
         clearPulseOverlay();
         clearIframeSelection(rendition);
 
+        // If a viewport/fullscreen resize occurred right before this navigation and
+        // hadn't applied yet, sync stage dimensions immediately before displaying target.
+        const targetW = container.clientWidth;
+        const targetH = container.clientHeight;
+        if (targetW > 0 && targetH > 0) {
+          const st = (
+            rendition as unknown as {
+              manager?: { _stageSize?: { width: number; height: number } };
+            }
+          ).manager?._stageSize;
+          if (
+            (!st ||
+              Math.abs(st.width - targetW) > 2 ||
+              Math.abs(st.height - targetH) > 2) &&
+            applyRenditionStageDimensions(rendition, targetW, targetH)
+          ) {
+            lastObservedSizeRef.current = { w: targetW, h: targetH };
+          }
+        }
+
         try {
-          await rendition.display(target);
-          await arriveAtTarget(rendition, container, target, kind, navRev);
+          await rendition.display(effectiveTarget);
+          if (
+            navRev !== navRevisionRef.current ||
+            renditionRef.current !== rendition
+          ) {
+            return false;
+          }
+          onDisplayed?.();
+          await arriveAtTarget(rendition, container, effectiveTarget, kind, navRev);
           if (
             kind === 'return' &&
             navRev === navRevisionRef.current &&
             renditionRef.current === rendition
           ) {
-            latestCfiRef.current = target;
+            latestCfiRef.current = effectiveTarget;
           }
+          return true;
         } catch {
           // Ignore stale/cancelled navigation errors
+          return false;
         }
       },
-      [arriveAtTarget, clearIframeSelection, clearPulseOverlay]
+      [arriveAtTarget, cancelScheduledRealign, clearIframeSelection, clearPulseOverlay]
     );
 
     const resolveAnchorScrollPosition = useCallback(
@@ -1138,10 +1508,13 @@ export const EpubReaderView = React.memo(
                 locationOf?: (target: string) => { left: number; top: number };
               }
             ).locationOf?.(anchorCfi);
+            // epub.js Contents.locationOf returns { left: 0, top: 0 } on lookup miss;
+            // only accept it as fallback when it resolved a non-zero offset.
             if (
               locOffset &&
               Number.isFinite(locOffset.left) &&
-              Number.isFinite(locOffset.top)
+              Number.isFinite(locOffset.top) &&
+              (locOffset.left > 0 || locOffset.top > 0)
             ) {
               targetLeft = locOffset.left;
               targetTop = locOffset.top;
@@ -1157,7 +1530,11 @@ export const EpubReaderView = React.memo(
           const iframeTop = view.iframe?.getBoundingClientRect().top ?? 0;
           const scrollerTop = scroller?.getBoundingClientRect().top ?? 0;
           const curScrollTop = scroller?.scrollTop ?? 0;
-          const rawY = curScrollTop + (iframeTop + targetTop - scrollerTop) - 64;
+          const topMargin = Math.min(
+            56,
+            Math.round((scroller?.clientHeight ?? 600) * 0.08)
+          );
+          const rawY = curScrollTop + (iframeTop + targetTop - scrollerTop) - topMargin;
           const maxTop = scroller
             ? Math.max(0, scroller.scrollHeight - scroller.clientHeight)
             : Math.max(0, rawY);
@@ -1169,11 +1546,17 @@ export const EpubReaderView = React.memo(
 
         const dir =
           (doc.body?.dir || doc.documentElement?.dir || 'ltr').toLowerCase();
+        const relativeLeft =
+          (view.iframe && scroller
+            ? view.iframe.getBoundingClientRect().left -
+              scroller.getBoundingClientRect().left +
+              scroller.scrollLeft
+            : 0) + targetLeft;
         const maxScrollLeft = scroller
           ? Math.max(0, scroller.scrollWidth - delta)
-          : Math.max(0, Math.floor(targetLeft / delta) * delta);
+          : Math.max(0, Math.floor(relativeLeft / delta) * delta);
 
-        let distX = Math.floor(targetLeft / delta) * delta;
+        let distX = Math.floor(Math.max(0, relativeLeft + 1) / delta) * delta;
         if (dir === 'rtl') {
           distX += delta - container.clientWidth;
         }
@@ -1193,22 +1576,6 @@ export const EpubReaderView = React.memo(
         const rev = ++layoutRevisionRef.current;
         activeRealignRevRef.current = rev;
         const startNavRev = navRevisionRef.current;
-        isRealigningRef.current = true;
-
-        if (reason === 'style') {
-          const stableAnchor =
-            resizeAnchorCfiRef.current ?? latestCfiRef.current;
-          pendingAnchorCfiRef.current = stableAnchor;
-          resizeAnchorCfiRef.current = stableAnchor;
-        } else {
-          const stableAnchor =
-            pendingAnchorCfiRef.current ??
-            resizeAnchorCfiRef.current ??
-            latestCfiRef.current;
-          pendingAnchorCfiRef.current = stableAnchor;
-          resizeAnchorCfiRef.current = stableAnchor;
-        }
-        const anchorCfi = pendingAnchorCfiRef.current;
 
         const w = container.clientWidth;
         const h = container.clientHeight;
@@ -1218,6 +1585,23 @@ export const EpubReaderView = React.memo(
           }
           return;
         }
+
+        if (reason === 'style') {
+          const stableAnchor =
+            resizeAnchorCfiRef.current ??
+            captureLiveVisibleCfi(rendition, container);
+          pendingAnchorCfiRef.current = stableAnchor;
+          resizeAnchorCfiRef.current = stableAnchor;
+        } else {
+          const stableAnchor =
+            pendingAnchorCfiRef.current ??
+            resizeAnchorCfiRef.current ??
+            captureLiveVisibleCfi(rendition, container);
+          pendingAnchorCfiRef.current = stableAnchor;
+          resizeAnchorCfiRef.current = stableAnchor;
+        }
+        const anchorCfi = pendingAnchorCfiRef.current;
+        isRealigningRef.current = true;
 
         // In scrolled flow, pure viewport-height changes (e.g. F11 chrome toggling, toolbars)
         // never change line wrapping. Adjust the scroll viewport height in place without
@@ -1301,68 +1685,27 @@ export const EpubReaderView = React.memo(
           let usedInPlaceResize = false;
 
           if (currentW > 0 && currentH > 0) {
-            const manager = (
+            const managerLayoutName = (
               rendition as unknown as {
-                manager?: {
-                  _stageSize?: { width: number; height: number };
-                  _bounds?: DOMRect | { width: number; height: number };
-                  stage?: {
-                    size: (w?: number, h?: number) => { width: number; height: number };
-                    settings?: { width?: number | string; height?: number | string };
-                  };
-                  settings?: { gap?: number };
-                  viewSettings?: { width: number; height: number };
-                  layout?: { name?: string };
-                  updateLayout?: () => void;
-                  bounds?: () => DOMRect | { width: number; height: number };
-                  views?: { show?: () => void };
-                };
+                manager?: { layout?: { name?: string } };
               }
-            ).manager;
-            const rendSettings = (
-              rendition as unknown as {
-                settings?: { width?: number; height?: number; gap?: number };
-              }
-            ).settings;
+            ).manager?.layout?.name;
             const activeViews = getRenditionViews(rendition);
             const canResizeInPlace =
               activeViews.length > 0 &&
               activeViews.every((v) => Boolean(v.contents && v.iframe)) &&
-              Boolean(manager?.stage) &&
-              typeof manager?.updateLayout === 'function' &&
-              manager?.layout?.name !== 'pre-paginated';
+              managerLayoutName !== 'pre-paginated';
 
-            if (canResizeInPlace && manager?.stage) {
+            if (
+              canResizeInPlace &&
+              applyRenditionStageDimensions(
+                rendition,
+                currentW,
+                currentH,
+                activeViews
+              )
+            ) {
               usedInPlaceResize = true;
-              const nextGap = currentW < 640 ? 16 : 32;
-              if (rendSettings) {
-                rendSettings.width = currentW;
-                rendSettings.height = currentH;
-                rendSettings.gap = nextGap;
-              }
-              if (manager.stage.settings) {
-                manager.stage.settings.width = currentW;
-                manager.stage.settings.height = currentH;
-              }
-              const stageSize = manager.stage.size(currentW, currentH);
-              manager._stageSize = stageSize;
-              if (manager.bounds) {
-                manager._bounds = manager.bounds();
-              }
-              if (manager.settings) {
-                manager.settings.gap = nextGap;
-              }
-              if (manager.viewSettings) {
-                manager.viewSettings.width = stageSize.width;
-                manager.viewSettings.height = stageSize.height;
-              }
-              activeViews.forEach((v) => {
-                if (v.contents && v.iframe) {
-                  v.size?.(stageSize.width, stageSize.height);
-                }
-              });
-              manager.updateLayout?.();
-              manager.views?.show?.();
             } else {
               (
                 rendition.resize as (
@@ -1372,6 +1715,7 @@ export const EpubReaderView = React.memo(
                 ) => void
               )(currentW, currentH, anchorCfi);
             }
+            lastObservedSizeRef.current = { w: currentW, h: currentH };
           }
 
           if (
@@ -1437,7 +1781,7 @@ export const EpubReaderView = React.memo(
 
           // Align directly in place via the live Range/CFI coordinate without calling
           // DefaultViewManager.display() (which resets scrollTo(0, 0) and falls back to column 0
-          // if locationOf fails), falling back to rendition.display only if view was recreated.
+          // if locationOf fails), falling back cleanly only if view was recreated.
           let alignedInPlace = false;
           if (usedInPlaceResize && anchorCfi && epubScroller) {
             const resolved = resolveAnchorScrollPosition(
@@ -1452,21 +1796,42 @@ export const EpubReaderView = React.memo(
                     scrollTo?: (x: number, y: number, silent?: boolean) => void;
                     scrollLeft?: number;
                     scrollTop?: number;
+                    ignore?: boolean;
                   };
                 }
               ).manager;
-              if (typeof manager?.scrollTo === 'function') {
-                manager.scrollTo(resolved.distX, resolved.distY, true);
-              } else {
-                epubScroller.scrollLeft = resolved.distX;
-                epubScroller.scrollTop = resolved.distY;
+              const deltaScrollX = Math.abs(
+                epubScroller.scrollLeft - resolved.distX
+              );
+              const deltaScrollY = Math.abs(
+                epubScroller.scrollTop - resolved.distY
+              );
+              if (deltaScrollX > 1 || deltaScrollY > 1) {
+                if (typeof manager?.scrollTo === 'function') {
+                  manager.scrollTo(resolved.distX, resolved.distY, true);
+                  requestAnimationFrame(() => {
+                    if (manager) manager.ignore = false;
+                  });
+                } else {
+                  epubScroller.scrollLeft = resolved.distX;
+                  epubScroller.scrollTop = resolved.distY;
+                }
               }
               alignedInPlace = true;
             }
           }
 
           if (!alignedInPlace && anchorCfi) {
-            await rendition.display(anchorCfi);
+            // If non-in-place resize ran and rendition already queued display() via onResized,
+            // wait for that queued task instead of issuing a second duplicate display(anchorCfi).
+            const renditionLoc = (
+              rendition as unknown as { location?: { start?: unknown }; q?: { enqueue: (fn: () => void) => Promise<unknown> } }
+            );
+            if (!usedInPlaceResize && renditionLoc.location?.start && renditionLoc.q) {
+              await renditionLoc.q.enqueue(() => undefined);
+            } else {
+              await rendition.display(anchorCfi);
+            }
             if (
               rev !== layoutRevisionRef.current ||
               navRevisionRef.current !== startNavRev ||
@@ -1515,6 +1880,7 @@ export const EpubReaderView = React.memo(
       },
       [
         applyStylesToContents,
+        captureLiveVisibleCfi,
         clearPulseOverlay,
         resolveAnchorScrollPosition,
         syncHighlightsOnRendition,
@@ -1534,6 +1900,7 @@ export const EpubReaderView = React.memo(
       pendingAnchorCfiRef.current = undefined;
       resizeAnchorCfiRef.current = undefined;
       lastEmittedSelKeyRef.current = '';
+      lastEmittedLocKeyRef.current = '';
       isRealigningRef.current = false;
       appliedHighlightIdsRef.current.clear();
 
@@ -1546,7 +1913,25 @@ export const EpubReaderView = React.memo(
           if (cancelled) return;
 
           const nav = await book.loaded.navigation;
-          const flatToc = flattenNavItems(nav?.toc ?? []);
+          const spineItems = (
+            book.spine as unknown as {
+              spineItems?: Array<{ href?: string }>;
+            }
+          ).spineItems;
+          const spineHrefs = (spineItems ?? [])
+            .map((s) => s.href)
+            .filter((h): h is string => Boolean(h));
+          const pkg = book.packaging as unknown as {
+            navPath?: string;
+            ncxPath?: string;
+          };
+          const navBaseHref = pkg?.navPath || pkg?.ncxPath || undefined;
+          const flatToc = flattenNavItems(
+            nav?.toc ?? [],
+            0,
+            navBaseHref,
+            spineHrefs
+          );
           tocRef.current = flatToc;
           onTocLoaded(flatToc);
 
@@ -1570,6 +1955,52 @@ export const EpubReaderView = React.memo(
             allowScriptedContent: false,
           } as Parameters<Book['renderTo']>[1]);
           renditionRef.current = rendition;
+
+          // Harden epub.js Queue.run against rejected task promises so a failed
+          // display()/section lookup can never permanently deadlock q.running.
+          const rendQ = (rendition as unknown as {
+            q?: {
+              _q?: unknown[];
+              running?: boolean | Promise<unknown>;
+              paused?: boolean;
+              defered?: { resolve: () => void; promise: Promise<void> };
+              tick?: (cb: () => void) => void;
+              dequeue?: () => Promise<unknown>;
+              run?: () => Promise<void>;
+            };
+          }).q;
+          if (
+            rendQ &&
+            typeof rendQ.run === 'function' &&
+            typeof rendQ.dequeue === 'function'
+          ) {
+            rendQ.run = function safeQueueRun(this: typeof rendQ) {
+              if (!this.running) {
+                this.running = true;
+                let resolveFn: () => void = () => undefined;
+                const promise = new Promise<void>((res) => {
+                  resolveFn = res;
+                });
+                this.defered = { resolve: resolveFn, promise };
+              }
+              const tickFn = this.tick ?? requestAnimationFrame;
+              tickFn.call(window, () => {
+                if (this._q && this._q.length) {
+                  this.dequeue!().then(
+                    () => this.run!(),
+                    () => this.run!()
+                  );
+                } else {
+                  this.defered?.resolve?.();
+                  this.running = undefined;
+                }
+              });
+              if (this.paused === true) {
+                this.paused = false;
+              }
+              return this.defered?.promise ?? Promise.resolve();
+            };
+          }
 
           const epubScroller = container.querySelector(
             '.epub-container'
@@ -1604,6 +2035,7 @@ export const EpubReaderView = React.memo(
               isEnabled: () => settingsRef.current.epubFlow === 'paginated',
               getSelection: () => contents.window?.getSelection?.() ?? null,
               onSwipe: (swipeDir) => {
+                cancelScheduledRealign();
                 navRevisionRef.current += 1;
                 isRealigningRef.current = false;
                 pendingAnchorCfiRef.current = undefined;
@@ -1637,6 +2069,7 @@ export const EpubReaderView = React.memo(
                 !e.altKey
               ) {
                 e.preventDefault();
+                cancelScheduledRealign();
                 navRevisionRef.current += 1;
                 isRealigningRef.current = false;
                 pendingAnchorCfiRef.current = undefined;
@@ -1655,6 +2088,7 @@ export const EpubReaderView = React.memo(
                 !e.altKey
               ) {
                 e.preventDefault();
+                cancelScheduledRealign();
                 navRevisionRef.current += 1;
                 isRealigningRef.current = false;
                 pendingAnchorCfiRef.current = undefined;
@@ -1675,6 +2109,7 @@ export const EpubReaderView = React.memo(
                 onBeforeKeyTurnRef.current?.();
                 if (settingsRef.current.epubFlow === 'paginated') {
                   e.preventDefault();
+                  cancelScheduledRealign();
                   navRevisionRef.current += 1;
                   isRealigningRef.current = false;
                   pendingAnchorCfiRef.current = undefined;
@@ -2162,6 +2597,12 @@ export const EpubReaderView = React.memo(
               latestHrefRef.current = location.start.href;
             }
 
+            const locKey = `${effectiveCfi}|${pct}|${chapterLabel}|${location.start.href ?? ''}`;
+            if (lastEmittedLocKeyRef.current === locKey) {
+              return;
+            }
+            lastEmittedLocKeyRef.current = locKey;
+
             onLocationChange(
               {
                 cfi: effectiveCfi,
@@ -2468,25 +2909,37 @@ export const EpubReaderView = React.memo(
       syncHighlightsOnRendition(rendition, false);
     }, [highlights, tokens, ready, syncHighlightsOnRendition]);
 
-    // Resize observer for sidebar toggles, immersive mode, & viewport changes
+    // Resize observer for F11, native fullscreen, immersive mode, & viewport changes
     useEffect(() => {
       const el = containerRef.current;
       if (!el || !ready) return;
       if (lastObservedSizeRef.current.w <= 0 || lastObservedSizeRef.current.h <= 0) {
         lastObservedSizeRef.current = { w: el.clientWidth, h: el.clientHeight };
       }
-      let timer: number | undefined;
-      const scheduleRealign = (force = false) => {
+      const scheduleRealign = (fromFsOrOrientation = false) => {
         const w = el.clientWidth;
         const h = el.clientHeight;
         if (w <= 0 || h <= 0) return;
-        const dw = Math.abs(w - lastObservedSizeRef.current.w);
-        const dh = Math.abs(h - lastObservedSizeRef.current.h);
-        if (!force && dw <= 2 && dh <= 2) {
+
+        const rendition = renditionRef.current;
+        const stageSize = (
+          rendition as unknown as {
+            manager?: { _stageSize?: { width: number; height: number } };
+          } | null
+        )?.manager?._stageSize;
+
+        const dwObserved = Math.abs(w - lastObservedSizeRef.current.w);
+        const dhObserved = Math.abs(h - lastObservedSizeRef.current.h);
+        const dwStage = stageSize ? Math.abs(w - stageSize.width) : dwObserved;
+        const dhStage = stageSize ? Math.abs(h - stageSize.height) : dhObserved;
+        if (dwObserved <= 2 && dhObserved <= 2 && dwStage <= 2 && dhStage <= 2) {
           return;
         }
+
         if (!pendingAnchorCfiRef.current) {
-          const anchor = resizeAnchorCfiRef.current ?? latestCfiRef.current;
+          const anchor =
+            resizeAnchorCfiRef.current ??
+            (rendition ? captureLiveVisibleCfi(rendition, el) : latestCfiRef.current);
           if (anchor) {
             pendingAnchorCfiRef.current = anchor;
             resizeAnchorCfiRef.current = anchor;
@@ -2494,32 +2947,39 @@ export const EpubReaderView = React.memo(
         }
         isRealigningRef.current = true;
         lastObservedSizeRef.current = { w, h };
-        window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          const rendition = renditionRef.current;
-          if (!rendition) return;
-          void realignRenditionLayout(rendition, el, 'resize');
-        }, force ? 140 : 95);
+        window.clearTimeout(realignTimerRef.current);
+        realignTimerRef.current = window.setTimeout(() => {
+          realignTimerRef.current = undefined;
+          const activeRendition = renditionRef.current;
+          if (!activeRendition) return;
+          void realignRenditionLayout(activeRendition, el, 'resize');
+        }, fromFsOrOrientation ? 140 : 95);
       };
       const unsubFs = subscribeFullscreenAndOrientationChange(() => {
         scheduleRealign(true);
+      });
+      const unsubBrowserFs = subscribeBrowserFullscreenChange(() => {
+        scheduleRealign(false);
       });
       const onWindowResize = () => scheduleRealign(false);
       window.addEventListener('resize', onWindowResize);
       const ro = new ResizeObserver(() => scheduleRealign(false));
       ro.observe(el);
       return () => {
-        window.clearTimeout(timer);
+        window.clearTimeout(realignTimerRef.current);
+        realignTimerRef.current = undefined;
         unsubFs();
+        unsubBrowserFs();
         window.removeEventListener('resize', onWindowResize);
         ro.disconnect();
       };
-    }, [ready, realignRenditionLayout]);
+    }, [ready, realignRenditionLayout, captureLiveVisibleCfi]);
 
     useImperativeHandle(
       ref,
       () => ({
         prev: () => {
+          cancelScheduledRealign();
           navRevisionRef.current += 1;
           isRealigningRef.current = false;
           pendingAnchorCfiRef.current = undefined;
@@ -2531,6 +2991,7 @@ export const EpubReaderView = React.memo(
           void renditionRef.current?.prev();
         },
         next: () => {
+          cancelScheduledRealign();
           navRevisionRef.current += 1;
           isRealigningRef.current = false;
           pendingAnchorCfiRef.current = undefined;
@@ -2546,10 +3007,10 @@ export const EpubReaderView = React.memo(
           options?: {
             kind?: 'bookmark' | 'highlight' | 'toc' | 'search' | 'link' | 'return';
             highlightId?: string;
+            onDisplayed?: () => void;
           }
-        ) => {
-          void navigateToTarget(target, options?.kind ?? 'toc');
-        },
+        ) =>
+          navigateToTarget(target, options?.kind ?? 'toc', options?.onDisplayed),
         clearSelection: () => {
           lastEmittedSelKeyRef.current = '';
           clearIframeSelection();
@@ -2684,7 +3145,7 @@ export const EpubReaderView = React.memo(
                 touchAction: isPaginated ? 'pan-y' : 'auto',
               } as React.CSSProperties
             }
-            className={`h-full ${
+            className={`h-full min-w-0 min-h-0 overflow-hidden ${
               isPaginated ? 'reader-content' : 'w-full'
             }`}
           />

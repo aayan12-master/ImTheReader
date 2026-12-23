@@ -183,13 +183,25 @@ export function resolveEpubTocHref(
   const normalizedNavBase = navBaseHref
     ? stripLeadingSlash(normalizePosixPath(navBaseHref))
     : undefined;
+  const isKnownSpineHref = (href: string): boolean => {
+    const clean = stripLeadingSlash(normalizePosixPath(href.split('#')[0]));
+    const decoded = safeDecode(clean);
+    return spineHrefs.some((s) => {
+      const sc = stripLeadingSlash(normalizePosixPath(s.split('#')[0]));
+      return sc === clean || safeDecode(sc) === decoded;
+    });
+  };
   const resolved = resolveEpubInternalHref(trimmed, normalizedNavBase, spineHrefs);
-  if (resolved) return resolved.displayTarget;
+  if (resolved && isKnownSpineHref(resolved.spineHref)) {
+    return resolved.displayTarget;
+  }
 
   // Try without navBase directory (in case navHref was already OPF-relative)
   if (normalizedNavBase) {
     const direct = resolveEpubInternalHref(trimmed, undefined, spineHrefs);
-    if (direct) return direct.displayTarget;
+    if (direct && isKnownSpineHref(direct.spineHref)) {
+      return direct.displayTarget;
+    }
   }
 
   return trimmed;
