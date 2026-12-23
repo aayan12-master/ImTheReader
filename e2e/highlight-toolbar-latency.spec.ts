@@ -223,13 +223,11 @@ test.describe('Step 2 — Highlight Toolbar Latency & Selection Reliability', ()
     expect(firstLatencyMs).toBeLessThan(100);
     await expect(popover).toBeVisible();
 
-    // 2. Verify selection Range stayed preserved & non-collapsed while trying all 5 highlight colors + adding note
+    // 2. Verify selection Range stayed preserved & non-collapsed while trying all compatible passage styles + adding note
     for (const label of [
-      'Highlight Warm Sun',
-      'Highlight Sage',
-      'Highlight Periwinkle',
-      'Highlight Muted Rose',
-      'Highlight Terracotta',
+      'Highlight Future Reference',
+      'Highlight Personal Note',
+      'Highlight Important Passage',
     ]) {
       await popover.getByRole('button', { name: label }).click();
     }

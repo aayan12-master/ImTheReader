@@ -1,4 +1,8 @@
 import type { AppSettings, ReaderSettings } from '../types';
+import {
+  DEFAULT_HIGHLIGHT_STYLES,
+  sanitizeHighlightStyles,
+} from '../books/highlightStyles';
 
 const STORAGE_KEY = 'imthereader:settings:v1';
 
@@ -30,6 +34,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     dailyMinutes: 25,
     yearlyBooks: 18,
   },
+  highlightStyles: DEFAULT_HIGHLIGHT_STYLES,
 };
 
 export function loadAppSettings(): AppSettings {
@@ -56,6 +61,10 @@ export function loadAppSettings(): AppSettings {
         ...DEFAULT_APP_SETTINGS.goals,
         ...(parsed.goals ?? {}),
       },
+      highlightStyles: sanitizeHighlightStyles(
+        parsed.highlightStyles,
+        DEFAULT_HIGHLIGHT_STYLES
+      ),
     };
   } catch {
     return DEFAULT_APP_SETTINGS;

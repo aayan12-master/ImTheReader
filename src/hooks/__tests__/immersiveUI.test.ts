@@ -350,4 +350,58 @@ describe('Unified Mobile Swipe Controller', () => {
     ctrl.onPointerUp({ clientX: 250, clientY: 300, pointerType: 'touch', pointerId: 1 });
     expect(turns).toEqual(['next']);
   });
+
+  it('locks vertical scroll intent even if the drag curves horizontally at the end', () => {
+    const turns: PageTurnDirection[] = [];
+    const ctrl = createUnifiedSwipeController({
+      isEnabled: () => true,
+      getSelection: () => null,
+      onSwipe: (d) => turns.push(d),
+    });
+
+    // Starts moving vertically (dy = -40, dx = 2) -> locks y axis, then curves far left (dx = -120, dy = -80)
+    ctrl.onTouchStart({ touches: [{ clientX: 200, clientY: 500 }] as unknown as TouchList, target: null });
+    ctrl.onTouchMove({ touches: [{ clientX: 202, clientY: 460 }] as unknown as TouchList });
+    ctrl.onTouchMove({ touches: [{ clientX: 80, clientY: 420 }] as unknown as TouchList });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 80, clientY: 420 }] as unknown as TouchList,
+    });
+    expect(turns).toEqual([]);
+
+    // Genuine horizontal swipe still works immediately afterward
+    ctrl.onTouchStart({ touches: [{ clientX: 300, clientY: 400 }] as unknown as TouchList, target: null });
+    ctrl.onTouchMove({ touches: [{ clientX: 240, clientY: 402 }] as unknown as TouchList });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 180, clientY: 404 }] as unknown as TouchList,
+    });
+    expect(turns).toEqual(['next']);
+  });
+
+  it('deduplicates combined pointerdown+touchstart+touchend+pointerup and tracks pointercancel per pointerId', () => {
+    const turns: PageTurnDirection[] = [];
+    const ctrl = createUnifiedSwipeController({
+      isEnabled: () => true,
+      getSelection: () => null,
+      onSwipe: (d) => turns.push(d),
+    });
+
+    ctrl.onPointerDown({ clientX: 280, clientY: 320, pointerType: 'touch', pointerId: 7, isPrimary: true, target: null });
+    ctrl.onTouchStart({ touches: [{ clientX: 280, clientY: 320 }] as unknown as TouchList, target: null });
+    ctrl.onTouchMove({ touches: [{ clientX: 150, clientY: 322 }] as unknown as TouchList });
+    ctrl.onTouchEnd({
+      touches: [] as unknown as TouchList,
+      changedTouches: [{ clientX: 150, clientY: 322 }] as unknown as TouchList,
+    });
+    ctrl.onPointerUp({ clientX: 150, clientY: 322, pointerType: 'touch', pointerId: 7 });
+    expect(turns).toEqual(['next']);
+
+    // Two pointers down, cancel pointer 2, release pointer 1 -> multi-touch still blocks accidental turn
+    ctrl.onPointerDown({ clientX: 280, clientY: 300, pointerType: 'touch', pointerId: 10, target: null });
+    ctrl.onPointerDown({ clientX: 180, clientY: 300, pointerType: 'touch', pointerId: 11, target: null });
+    ctrl.onPointerCancel({ pointerId: 11 });
+    ctrl.onPointerUp({ clientX: 140, clientY: 300, pointerType: 'touch', pointerId: 10 });
+    expect(turns).toEqual(['next']);
+  });
 });

@@ -218,10 +218,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
                     <div
                       className="h-full rounded-full bg-[var(--site-terracotta)] transition-all duration-300"
                       style={{
-                        width: `${Math.max(
-                          continueBook.progress.percentage,
-                          2
-                        )}%`,
+                        width: `${continueBook.progress.percentage}%`,
                       }}
                     />
                   </div>
@@ -253,7 +250,11 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
                   </button>
                   {continueBook.lastOpenedAt && (
                     <span className="text-xs text-[var(--site-muted)] sm:ml-auto w-full sm:w-auto">
-                      Opened {formatRelativeTime(continueBook.lastOpenedAt)}
+                      Opened{' '}
+                      {(() => {
+                        const rel = formatRelativeTime(continueBook.lastOpenedAt);
+                        return rel.charAt(0).toLowerCase() + rel.slice(1);
+                      })()}
                     </span>
                   )}
                 </div>
@@ -293,7 +294,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
               <button
                 type="button"
                 onClick={() => navigate({ name: 'stats' })}
-                className="text-xs font-medium text-[var(--site-terracotta-strong)] hover:underline"
+                className="text-xs font-medium text-[var(--site-terracotta-strong)] hover:underline inline-flex items-center min-h-[36px] sm:min-h-0"
               >
                 Statistics
               </button>
@@ -358,7 +359,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
             <button
               type="button"
               onClick={() => navigate({ name: 'settings' })}
-              className="text-[var(--site-terracotta-strong)] font-medium hover:underline"
+              className="text-[var(--site-terracotta-strong)] font-medium hover:underline inline-flex items-center min-h-[36px] sm:min-h-0"
             >
               Adjust
             </button>

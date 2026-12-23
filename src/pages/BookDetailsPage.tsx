@@ -11,8 +11,11 @@ import {
 } from 'lucide-react';
 import type { ReadingStatus } from '../types';
 import { useLibrary } from '../context/LibraryContext';
+import { useTheme } from '../context/ThemeContext';
 import { useRouter } from '../context/RouterContext';
 import { BookCover } from '../components/layout/BookCover';
+import { READING_THEMES } from '../themes/readingThemes';
+import { resolveHighlightVisuals } from '../books/highlightStyles';
 import {
   formatBytes,
   formatDurationMinutes,
@@ -42,6 +45,9 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
     removeBook,
   } = useLibrary();
   const { navigate, goBack } = useRouter();
+  const { resolvedSiteTheme } = useTheme();
+  const siteTokens =
+    READING_THEMES[resolvedSiteTheme === 'dark' ? 'dark' : 'paper'];
 
   const libraryBook = useMemo(
     () => books.find((b) => b.id === bookId),
@@ -146,14 +152,16 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
         <div className="md:col-span-8 lg:col-span-8 space-y-6 min-w-0">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              {categories.map((cat) => (
-                <span
-                  key={cat}
-                  className="rounded-full border border-[var(--site-border)] bg-[var(--site-surface)] px-3 py-1 text-xs font-medium text-[var(--site-charcoal)]"
-                >
-                  {cat}
-                </span>
-              ))}
+              {categories
+                .filter((cat) => cat.trim().toLowerCase() !== format.toLowerCase())
+                .map((cat) => (
+                  <span
+                    key={cat}
+                    className="rounded-full border border-[var(--site-border)] bg-[var(--site-surface)] px-3 py-1 text-xs font-medium text-[var(--site-charcoal)]"
+                  >
+                    {cat}
+                  </span>
+                ))}
               <span className="rounded-full bg-[var(--site-elevated)] px-3 py-1 text-xs font-semibold uppercase tracking-wider">
                 {format}
               </span>
@@ -180,9 +188,11 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
 
           {/* Progress Bar */}
           <div className="rounded-2xl border border-[var(--site-border)] bg-[var(--site-surface)] p-4 sm:p-5 max-w-xl">
-            <div className="flex items-center justify-between text-xs text-[var(--site-charcoal)] mb-2">
-              <span>{libraryBook.progress.label || 'Ready to begin'}</span>
-              <span className="font-semibold tabular-nums">
+            <div className="flex items-center justify-between gap-3 text-xs text-[var(--site-charcoal)] mb-2 min-w-0">
+              <span className="truncate min-w-0">
+                {libraryBook.progress.label || 'Ready to begin'}
+              </span>
+              <span className="font-semibold tabular-nums shrink-0 whitespace-nowrap">
                 {libraryBook.progress.percentage}% complete
               </span>
             </div>
@@ -330,7 +340,7 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
               <button
                 type="button"
                 onClick={() => void handleSaveNotes()}
-                className="rounded-xl bg-[var(--site-ink)] text-[var(--site-surface)] px-4 py-2 text-xs font-medium hover:opacity-90"
+                className="rounded-xl bg-[var(--site-ink)] text-[var(--site-surface)] px-4 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 text-xs font-medium hover:opacity-90"
               >
                 Save Notes
               </button>
@@ -353,37 +363,49 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
                 </p>
               ) : (
                 <div className="space-y-2.5 max-h-52 overflow-y-auto calm-scroll">
-                  {bookHighlights.map((hl) => (
-                    <button
-                      key={hl.id}
-                      type="button"
-                      onClick={() =>
-                        navigate({
-                          name: 'reader',
-                          bookId: libraryBook.id,
-                          jump: {
-                            cfi: hl.cfiRange,
-                            chapter: hl.chapterIndex,
-                            offset: hl.startOffset,
-                            highlightId: hl.id,
-                          },
-                        })
-                      }
-                      className="w-full min-w-0 text-left rounded-xl border border-[var(--site-border)] bg-[var(--site-bg)] p-3 hover:border-[var(--site-terracotta)] transition-colors"
-                    >
-                      <p className="font-editorial text-sm italic line-clamp-2 break-words [overflow-wrap:anywhere]">
-                        “{hl.quote}”
-                      </p>
-                      {hl.note && (
-                        <p className="mt-1 text-xs text-[var(--site-charcoal)] line-clamp-1 break-words [overflow-wrap:anywhere]">
-                          Note: {hl.note}
+                  {bookHighlights.map((hl) => {
+                    const vis = resolveHighlightVisuals(hl, siteTokens);
+                    return (
+                      <button
+                        key={hl.id}
+                        type="button"
+                        onClick={() =>
+                          navigate({
+                            name: 'reader',
+                            bookId: libraryBook.id,
+                            jump: {
+                              cfi: hl.cfiRange,
+                              chapter: hl.chapterIndex,
+                              offset: hl.startOffset,
+                              highlightId: hl.id,
+                            },
+                          })
+                        }
+                        style={{ borderLeftColor: vis.border }}
+                        className="w-full min-w-0 text-left rounded-xl border border-[var(--site-border)] border-l-[3px] bg-[var(--site-bg)] p-3 hover:border-[var(--site-terracotta)] transition-colors space-y-1"
+                      >
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--site-charcoal)]">
+                          <span
+                            aria-hidden="true"
+                            className="h-2 w-2 rounded-full shrink-0"
+                            style={{ backgroundColor: vis.swatch }}
+                          />
+                          <span className="truncate">{vis.label}</span>
+                        </div>
+                        <p className="font-editorial text-sm italic line-clamp-2 break-words [overflow-wrap:anywhere]">
+                          “{hl.quote}”
                         </p>
-                      )}
-                      <p className="mt-1 text-[11px] text-[var(--site-muted)] truncate">
-                        {hl.locationLabel}
-                      </p>
-                    </button>
-                  ))}
+                        {hl.note && (
+                          <p className="text-xs text-[var(--site-charcoal)] line-clamp-1 break-words [overflow-wrap:anywhere]">
+                            Note: {hl.note}
+                          </p>
+                        )}
+                        <p className="text-[11px] text-[var(--site-muted)] truncate">
+                          {hl.locationLabel}
+                        </p>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -439,7 +461,7 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmDelete(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium text-[var(--site-muted)] hover:text-[var(--site-orange)] transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 text-xs font-medium text-[var(--site-muted)] hover:text-[var(--site-orange)] transition-colors"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Remove from library

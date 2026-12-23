@@ -15,6 +15,7 @@ import type {
   SearchMatch,
   TocItem,
 } from '../../types';
+import { resolveHighlightVisuals } from '../../books/highlightStyles';
 
 export type SidebarTab = 'toc' | 'annotations' | 'bookmarks' | 'search';
 
@@ -424,7 +425,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                   </p>
                 ) : (
                   highlights.map((hl) => {
-                    const swatch = tokens.highlightColors[hl.color];
+                    const visuals = resolveHighlightVisuals(hl, tokens);
                     return (
                       <div
                         key={hl.id}
@@ -432,7 +433,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                           backgroundColor: tokens.background,
                           borderColor: tokens.borderColor,
                           borderLeftWidth: '3px',
-                          borderLeftColor: swatch.border,
+                          borderLeftColor: visuals.border,
                         }}
                         className="rounded-xl border p-3 space-y-1.5"
                       >
@@ -441,6 +442,19 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                           onClick={() => onSelectHighlight(hl)}
                           className="w-full text-left"
                         >
+                          <div className="mb-1 flex items-center gap-1.5">
+                            <span
+                              aria-hidden="true"
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: visuals.swatch }}
+                            />
+                            <span
+                              style={{ color: tokens.secondaryText }}
+                              className="text-[11px] font-semibold truncate"
+                            >
+                              {visuals.label}
+                            </span>
+                          </div>
                           <p className="font-editorial text-xs italic leading-relaxed line-clamp-3">
                             “{hl.quote}”
                           </p>

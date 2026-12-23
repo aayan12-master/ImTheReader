@@ -19,6 +19,15 @@ export type HighlightColorId =
   | 'periwinkle'
   | 'rose';
 
+export type HighlightScope = 'word' | 'passage' | 'both';
+
+export interface HighlightStyle {
+  id: string;
+  label: string;
+  color: string; // normalized #RRGGBB
+  scope: HighlightScope;
+}
+
 export type FontFamilyId =
   | 'literata'
   | 'source_serif'
@@ -90,6 +99,7 @@ export interface AppSettings {
   reader: ReaderSettings;
   accessibility: AccessibilitySettings;
   goals: ReadingGoals;
+  highlightStyles: HighlightStyle[];
 }
 
 export interface BookLocation {
@@ -161,6 +171,9 @@ export interface Highlight {
   quote: string;
   note: string;
   color: HighlightColorId;
+  customColor?: string; // normalized #RRGGBB snapshot
+  styleId?: string; // stable HighlightStyle.id snapshot
+  purposeLabel?: string; // saved purpose label snapshot
   createdAt: number;
   updatedAt: number;
   // Format-specific anchor

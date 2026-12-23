@@ -409,10 +409,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
                           ? `Remove ${book.title} from favorites`
                           : `Add ${book.title} to favorites`
                       }
-                      className={`absolute top-2.5 right-2.5 rounded-full p-1.5 backdrop-blur-xs transition-opacity ${
+                      className={`absolute top-2 right-2 inline-flex min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 sm:p-1.5 items-center justify-center rounded-full backdrop-blur-xs transition-opacity ${
                         book.isFavorite
                           ? 'bg-[var(--site-surface)]/95 text-[var(--site-orange)] opacity-100'
-                          : 'bg-black/45 text-white opacity-0 group-hover:opacity-100 focus:opacity-100'
+                          : 'bg-black/45 text-white opacity-85 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100'
                       }`}
                     >
                       <Heart
@@ -519,7 +519,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
                     <button
                       type="button"
                       onClick={() => void toggleFavorite(book.id)}
-                      aria-label="Toggle favorite"
+                      aria-label={
+                        book.isFavorite
+                          ? `Remove ${book.title} from favorites`
+                          : `Add ${book.title} to favorites`
+                      }
                       className={`h-10 w-10 sm:h-9 sm:w-9 inline-flex items-center justify-center rounded-lg hover:bg-[var(--site-bg)] ${
                         book.isFavorite
                           ? 'text-[var(--site-orange)]'

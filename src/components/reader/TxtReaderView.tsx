@@ -41,6 +41,8 @@ import {
   trimRangeEdges,
 } from '../../utils/readerGestures';
 import { usePageTurnTransition } from '../../hooks/usePageTurnTransition';
+import { resolveHighlightVisuals } from '../../books/highlightStyles';
+import type { HighlightTooltipInfo } from './HighlightLabelTooltip';
 import type { SelectionDraft } from './HighlightPopover';
 
 export interface TxtReaderHandle {
@@ -74,6 +76,7 @@ interface TxtReaderViewProps {
     highlight: Highlight,
     coords: { x: number; y: number }
   ) => void;
+  onHoverHighlight?: (info: HighlightTooltipInfo | null) => void;
   onTapToggleChrome: (pointerType?: string) => void;
   onSelectionCleared?: () => void;
   onScrollActivity?: (
@@ -274,6 +277,7 @@ export const TxtReaderView = React.memo(
       onLocationChange,
       onSelectText,
       onClickHighlight,
+      onHoverHighlight,
       onTapToggleChrome,
       onSelectionCleared,
       onScrollActivity,
@@ -298,7 +302,7 @@ export const TxtReaderView = React.memo(
         },
       })
     );
-    const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isPaginated);
+    const { stageRef, creaseRef, triggerTurn } = usePageTurnTransition(isPaginated);
 
     const parsed = useMemo(() => {
       const text = new TextDecoder('utf-8').decode(buffer);
@@ -1193,6 +1197,7 @@ export const TxtReaderView = React.memo(
       pendingNavRef.current = null;
       clearPulse();
       clearSelection();
+      onHoverHighlight?.(null);
       if (readerSettings.epubFlow === 'scrolled') {
         if (chapterIndexRef.current < parsed.chapters.length - 1) {
           const nextChap = chapterIndexRef.current + 1;
@@ -1245,6 +1250,7 @@ export const TxtReaderView = React.memo(
       pendingNavRef.current = null;
       clearPulse();
       clearSelection();
+      onHoverHighlight?.(null);
       if (readerSettings.epubFlow === 'scrolled') {
         if (chapterIndexRef.current > 0) {
           const prevChap = chapterIndexRef.current - 1;
@@ -1538,56 +1544,94 @@ export const TxtReaderView = React.memo(
         }
 
         const primaryHl = covering[covering.length - 1];
-        const primarySwatch = tokens.highlightColors[primaryHl.color];
-        const outerSwatch = tokens.highlightColors[covering[0].color];
+        const primaryVis = resolveHighlightVisuals(primaryHl, tokens);
+        const outerVis = resolveHighlightVisuals(covering[0], tokens);
+        const combinedLabel =
+          covering.length > 1
+            ? Array.from(
+                new Set(
+                  covering.map((h) => resolveHighlightVisuals(h, tokens).label)
+                )
+              ).join(' · ')
+            : primaryVis.label;
 
         const bgStyle: React.CSSProperties =
           covering.length > 1
             ? {
                 backgroundImage: `linear-gradient(135deg, ${covering
                   .map((hl, idx) => {
-                    const c = tokens.highlightColors[hl.color].bg;
+                    const c = resolveHighlightVisuals(hl, tokens).bg;
                     const startPct = Math.round((idx / covering.length) * 100);
                     const endPct = Math.round(((idx + 1) / covering.length) * 100);
                     return `${c} ${startPct}%, ${c} ${endPct}%`;
                   })
                   .join(', ')})`,
                 color: tokens.primaryText,
-                borderTop: `1.5px dashed ${outerSwatch.border}`,
-                borderBottom: `2px solid ${primarySwatch.border}`,
+                borderTop: `1.5px dashed ${outerVis.border}`,
+                borderBottom: `2px solid ${primaryVis.border}`,
                 boxDecorationBreak: 'clone',
                 WebkitBoxDecorationBreak: 'clone',
                 borderRadius: '2px',
               }
             : {
-                backgroundColor: primarySwatch.bg,
+                backgroundColor: primaryVis.bg,
                 color: tokens.primaryText,
-                borderBottom: `2px solid ${primarySwatch.border}`,
+                borderBottom: `2px solid ${primaryVis.border}`,
                 boxDecorationBreak: 'clone',
                 WebkitBoxDecorationBreak: 'clone',
                 borderRadius: '2px',
               };
 
+        const emitHoverInfo = (el: HTMLElement) => {
+          const r = el.getBoundingClientRect();
+          onHoverHighlight?.({
+            highlightId: primaryHl.id,
+            label: combinedLabel,
+            swatch: primaryVis.swatch,
+            border: primaryVis.border,
+            x: r.left + r.width / 2,
+            y: r.top,
+            bottom: r.bottom,
+          });
+        };
+
         return (
           <mark
             key={`${primaryHl.id}-${segStart}-${segEnd}`}
+            tabIndex={0}
             data-highlight-id={primaryHl.id}
             data-highlight-ids={covering.map((h) => h.id).join(' ')}
+            aria-label={`${combinedLabel} highlight`}
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+                emitHoverInfo(e.currentTarget);
+              }
+            }}
+            onPointerLeave={() => onHoverHighlight?.(null)}
+            onFocus={(e) => emitHoverInfo(e.currentTarget)}
+            onBlur={() => onHoverHighlight?.(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                const r = e.currentTarget.getBoundingClientRect();
+                onClickHighlight(primaryHl, {
+                  x: r.left + r.width / 2,
+                  y: r.top,
+                });
+              }
+            }}
             onClick={(e) => {
               e.stopPropagation();
               const r = e.currentTarget.getBoundingClientRect();
+              emitHoverInfo(e.currentTarget);
               onClickHighlight(primaryHl, {
                 x: r.left + r.width / 2,
                 y: r.top,
               });
             }}
-            title={
-              covering.length > 1
-                ? `${covering.length} overlapping highlights — ${primaryHl.note || 'Click to edit'}`
-                : primaryHl.note || 'Click to edit highlight'
-            }
             style={bgStyle}
-            className="cursor-pointer"
+            className="cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1"
           >
             {meta.text.slice(segStart, segEnd)}
           </mark>
@@ -1629,9 +1673,9 @@ export const TxtReaderView = React.memo(
             }}
             onPointerMove={(e) => swipeCtrlRef.current.onPointerMove(e)}
             onPointerUp={(e) => swipeCtrlRef.current.onPointerUp(e)}
-            onPointerCancel={() => {
+            onPointerCancel={(e) => {
               isMouseDraggingRef.current = false;
-              swipeCtrlRef.current.onPointerCancel();
+              swipeCtrlRef.current.onPointerCancel(e);
             }}
             onTouchStart={(e) => swipeCtrlRef.current.onTouchStart(e)}
             onTouchMove={(e) => swipeCtrlRef.current.onTouchMove(e)}
@@ -1655,6 +1699,7 @@ export const TxtReaderView = React.memo(
             }}
         onScroll={(e) => {
           const el = e.currentTarget;
+          onHoverHighlight?.(null);
           onScrollActivity?.(el.scrollTop, el.clientHeight, el.scrollHeight);
           if (
             readerSettings.epubFlow === 'scrolled' &&
@@ -1828,15 +1873,12 @@ export const TxtReaderView = React.memo(
         </div>
       </div>
         </div>
-        {turnState && isPaginated && (
+        {isPaginated && (
           <div
-            key={turnState.seq}
+            ref={creaseRef}
             aria-hidden="true"
-            className={`imthereader-page-crease ${
-              turnState.dir === 'next'
-                ? 'imthereader-page-crease-next'
-                : 'imthereader-page-crease-prev'
-            }`}
+            className="imthereader-page-crease"
+            style={{ opacity: 0, display: 'none' }}
           />
         )}
       </div>

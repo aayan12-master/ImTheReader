@@ -22,6 +22,13 @@ import { BookCover } from '../components/layout/BookCover';
 import { getBookFileBuffer } from '../storage/db';
 import { READING_THEMES } from '../themes/readingThemes';
 import {
+  classifySelectionKind,
+  isStyleCompatibleWithSelection,
+  nearestLegacyColorId,
+  resolveCustomColorVisuals,
+  resolveHighlightVisuals,
+} from '../books/highlightStyles';
+import {
   computeBookAnnotationSummaries,
   selectDefaultNotesBookId,
   sortHighlightsList,
@@ -41,22 +48,26 @@ const HIGHLIGHT_COLORS: HighlightColorId[] = [
 export const NotesPage: React.FC = () => {
   const { books, highlights, isLoading, updateHighlight, removeHighlight } =
     useLibrary();
-  const { resolvedSiteTheme } = useTheme();
-  const siteHighlightColors =
-    READING_THEMES[resolvedSiteTheme === 'dark' ? 'dark' : 'paper']
-      .highlightColors;
+  const { settings, resolvedSiteTheme } = useTheme();
+  const siteTokens =
+    READING_THEMES[resolvedSiteTheme === 'dark' ? 'dark' : 'paper'];
+  const siteHighlightColors = siteTokens.highlightColors;
   const { navigate } = useRouter();
 
   const [query, setQuery] = useState('');
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
   const [viewTab, setViewTab] = useState<NotesViewTab>('all');
   const [sortOrder, setSortOrder] = useState<NotesSortOrder>('newest');
-  const [selectedColor, setSelectedColor] = useState<'all' | HighlightColorId>(
-    'all'
-  );
+  const [selectedFilterKey, setSelectedFilterKey] = useState<string>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [colorDraft, setColorDraft] = useState<HighlightColorId>('terracotta');
+  const [styleDraft, setStyleDraft] = useState<{
+    styleId?: string;
+    purposeLabel?: string;
+    customColor?: string;
+    keepSnapshot: boolean;
+  }>({ keepSnapshot: true });
   const [navNotice, setNavNotice] = useState<string | null>(null);
 
   const userPickedBookRef = useRef(false);
@@ -156,27 +167,51 @@ export const NotesPage: React.FC = () => {
     };
   }, [scopedHighlights, scopedPersonalNoteBooks]);
 
+  const styleFilterOptions = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; swatch: string }>();
+    for (const hl of scopedHighlights) {
+      const vis = resolveHighlightVisuals(hl, siteTokens);
+      const key = hl.purposeLabel?.trim() || hl.color;
+      if (!map.has(key)) {
+        map.set(key, { key, label: vis.label, swatch: vis.swatch });
+      }
+    }
+    return Array.from(map.values());
+  }, [scopedHighlights, siteTokens]);
+
   const filteredHighlights = useMemo(() => {
     const q = query.trim().toLowerCase();
     return scopedHighlights.filter((hl) => {
       if (viewTab === 'notes' && hl.note.trim().length === 0) return false;
-      if (selectedColor !== 'all' && hl.color !== selectedColor) return false;
+      const filterKey = hl.purposeLabel?.trim() || hl.color;
+      if (selectedFilterKey !== 'all' && filterKey !== selectedFilterKey) {
+        return false;
+      }
       if (q) {
         const b = bookMap.get(hl.bookId);
+        const vis = resolveHighlightVisuals(hl, siteTokens);
         const haystack = isAllBooksMode
-          ? `${hl.quote} ${hl.note} ${hl.locationLabel} ${b?.title ?? ''} ${
+          ? `${hl.quote} ${hl.note} ${vis.label} ${hl.locationLabel} ${b?.title ?? ''} ${
               b?.author ?? ''
             }`.toLowerCase()
-          : `${hl.quote} ${hl.note} ${hl.locationLabel}`.toLowerCase();
+          : `${hl.quote} ${hl.note} ${vis.label} ${hl.locationLabel}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
     });
-  }, [scopedHighlights, viewTab, selectedColor, query, bookMap, isAllBooksMode]);
+  }, [
+    scopedHighlights,
+    viewTab,
+    selectedFilterKey,
+    query,
+    bookMap,
+    isAllBooksMode,
+    siteTokens,
+  ]);
 
   const filteredBookNotes = useMemo(() => {
     if (viewTab === 'highlights') return [];
-    if (selectedColor !== 'all') return [];
+    if (selectedFilterKey !== 'all') return [];
     const q = query.trim().toLowerCase();
     return scopedPersonalNoteBooks.filter((b) => {
       if (!q) return true;
@@ -188,7 +223,7 @@ export const NotesPage: React.FC = () => {
   }, [
     scopedPersonalNoteBooks,
     viewTab,
-    selectedColor,
+    selectedFilterKey,
     query,
     isAllBooksMode,
   ]);
@@ -197,6 +232,12 @@ export const NotesPage: React.FC = () => {
     setEditingId(hl.id);
     setNoteDraft(hl.note);
     setColorDraft(hl.color);
+    setStyleDraft({
+      styleId: hl.styleId,
+      purposeLabel: hl.purposeLabel,
+      customColor: hl.customColor,
+      keepSnapshot: true,
+    });
   };
 
   const saveEdit = async (hl: Highlight) => {
@@ -204,6 +245,9 @@ export const NotesPage: React.FC = () => {
       ...hl,
       note: noteDraft.trim(),
       color: colorDraft,
+      styleId: styleDraft.styleId,
+      purposeLabel: styleDraft.purposeLabel,
+      customColor: styleDraft.customColor,
       updatedAt: Date.now(),
     });
     setEditingId(null);
@@ -301,8 +345,9 @@ export const NotesPage: React.FC = () => {
         lines.push('### Highlights');
         bHighlights.forEach((h) => {
           const pct = h.percentage ? ` (${h.percentage}%)` : '';
+          const vis = resolveHighlightVisuals(h, siteTokens);
           lines.push(`> "${h.quote}"`);
-          lines.push(`— *${h.locationLabel}${pct}* · ${siteHighlightColors[h.color].label}`);
+          lines.push(`— *${h.locationLabel}${pct}* · ${vis.label}`);
           if (h.note) lines.push(`Note: ${h.note}`);
           lines.push('');
         });
@@ -474,7 +519,9 @@ export const NotesPage: React.FC = () => {
                     value={s.book.id}
                     className="bg-[var(--site-surface)] text-[var(--site-ink)]"
                   >
-                    {s.book.title} ({s.highlightsCount} hl · {s.notesCount} notes)
+                    {s.book.title} ({s.highlightsCount}{' '}
+                    {s.highlightsCount === 1 ? 'highlight' : 'highlights'} ·{' '}
+                    {s.notesCount} {s.notesCount === 1 ? 'note' : 'notes'})
                   </option>
                 ))}
                 <option
@@ -662,46 +709,47 @@ export const NotesPage: React.FC = () => {
                 )}
               </div>
 
-              {viewTab !== 'notes' && (
+              {viewTab !== 'notes' && styleFilterOptions.length > 0 && (
                 <div
-                  className="flex flex-wrap items-center justify-between sm:justify-start gap-1.5 sm:gap-2 rounded-xl border border-[var(--site-border-strong)] bg-[var(--site-surface)] px-2.5 py-1.5 min-w-0 max-w-full"
+                  className="flex flex-wrap items-center justify-start gap-1.5 sm:gap-2 rounded-xl border border-[var(--site-border-strong)] bg-[var(--site-surface)] px-2.5 py-1.5 min-w-0 max-w-full"
                   role="group"
-                  aria-label="Filter by highlight color"
+                  aria-label="Filter by highlight style"
                 >
                   <button
                     type="button"
-                    aria-pressed={selectedColor === 'all'}
-                    onClick={() => setSelectedColor('all')}
+                    aria-pressed={selectedFilterKey === 'all'}
+                    onClick={() => setSelectedFilterKey('all')}
                     className={`rounded-lg px-2.5 py-1.5 min-h-[36px] text-xs font-medium ${
-                      selectedColor === 'all'
+                      selectedFilterKey === 'all'
                         ? 'bg-[var(--site-elevated)] text-[var(--site-ink)]'
                         : 'text-[var(--site-muted)]'
                     }`}
                   >
-                    All colors
+                    All styles
                   </button>
-                  {HIGHLIGHT_COLORS.map((cid) => {
-                    const token = siteHighlightColors[cid];
-                    const active = selectedColor === cid;
+                  {styleFilterOptions.map((opt) => {
+                    const active = selectedFilterKey === opt.key;
                     return (
                       <button
-                        key={cid}
+                        key={opt.key}
                         type="button"
-                        aria-label={`Filter ${token.label}`}
+                        aria-label={`Filter ${opt.label}`}
                         aria-pressed={active}
-                        onClick={() => setSelectedColor(active ? 'all' : cid)}
-                        className="h-10 w-10 sm:h-8 sm:w-8 shrink-0 inline-flex items-center justify-center rounded-full"
+                        onClick={() =>
+                          setSelectedFilterKey(active ? 'all' : opt.key)
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 min-h-[36px] text-xs font-medium max-w-full ${
+                          active
+                            ? 'border-[var(--site-ink)] bg-[var(--site-elevated)] text-[var(--site-ink)]'
+                            : 'border-[var(--site-border)] text-[var(--site-charcoal)] hover:bg-[var(--site-hover)]'
+                        }`}
                       >
                         <span
-                          style={{
-                            backgroundColor: token.swatch,
-                            outline: active
-                              ? '2px solid var(--site-ink)'
-                              : 'none',
-                            outlineOffset: '2px',
-                          }}
-                          className="h-5 w-5 rounded-full transition-transform hover:scale-110"
+                          aria-hidden="true"
+                          style={{ backgroundColor: opt.swatch }}
+                          className="h-3 w-3 rounded-full shrink-0 border border-black/15"
                         />
+                        <span className="truncate">{opt.label}</span>
                       </button>
                     );
                   })}
@@ -739,7 +787,7 @@ export const NotesPage: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setQuery('');
-                      setSelectedColor('all');
+                      setSelectedFilterKey('all');
                     }}
                     className="rounded-xl border border-[var(--site-border-strong)] bg-[var(--site-bg)] px-4 py-2.5 min-h-[44px] text-sm font-medium"
                   >
@@ -820,9 +868,17 @@ export const NotesPage: React.FC = () => {
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
                     {filteredHighlights.map((hl) => {
                       const book = bookMap.get(hl.bookId);
-                      const swatch = siteHighlightColors[hl.color];
+                      const swatch = resolveHighlightVisuals(hl, siteTokens);
                       const isEditing = editingId === hl.id;
                       const wasEdited = hl.updatedAt > hl.createdAt + 60_000;
+                      const selKind = isEditing
+                        ? classifySelectionKind(hl.quote)
+                        : 'ambiguous';
+                      const compatibleEditStyles = isEditing
+                        ? settings.highlightStyles.filter((st) =>
+                            isStyleCompatibleWithSelection(st.scope, selKind)
+                          )
+                        : [];
 
                       return (
                         <article
@@ -899,27 +955,84 @@ export const NotesPage: React.FC = () => {
 
                             {isEditing ? (
                               <div className="space-y-3 pt-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {HIGHLIGHT_COLORS.map((cid) => {
-                                    const cToken = siteHighlightColors[cid];
-                                    return (
-                                      <button
-                                        key={cid}
-                                        type="button"
-                                        onClick={() => setColorDraft(cid)}
-                                        style={{
-                                          backgroundColor: cToken.swatch,
-                                          outline:
-                                            colorDraft === cid
-                                              ? '2px solid var(--site-ink)'
-                                              : 'none',
-                                          outlineOffset: '2px',
-                                        }}
-                                        className="h-7 w-7 sm:h-5 sm:w-5 rounded-full"
-                                        aria-label={cToken.label}
-                                      />
-                                    );
-                                  })}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {compatibleEditStyles.length > 0
+                                    ? compatibleEditStyles.map((st) => {
+                                        const cVis = resolveCustomColorVisuals(
+                                          st.color,
+                                          st.label,
+                                          siteTokens
+                                        );
+                                        const active =
+                                          !styleDraft.keepSnapshot &&
+                                          styleDraft.styleId === st.id;
+                                        return (
+                                          <button
+                                            key={st.id}
+                                            type="button"
+                                            aria-pressed={active}
+                                            aria-label={st.label}
+                                            onClick={() => {
+                                              setColorDraft(
+                                                nearestLegacyColorId(st.color)
+                                              );
+                                              setStyleDraft({
+                                                styleId: st.id,
+                                                purposeLabel: st.label,
+                                                customColor: st.color,
+                                                keepSnapshot: false,
+                                              });
+                                            }}
+                                            style={{
+                                              backgroundColor: active
+                                                ? cVis.bg
+                                                : 'var(--site-bg)',
+                                              borderColor: active
+                                                ? cVis.border
+                                                : 'var(--site-border)',
+                                            }}
+                                            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 min-h-[36px] text-xs font-medium"
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className="h-2.5 w-2.5 rounded-full shrink-0"
+                                              style={{
+                                                backgroundColor: cVis.swatch,
+                                              }}
+                                            />
+                                            <span>{st.label}</span>
+                                          </button>
+                                        );
+                                      })
+                                    : HIGHLIGHT_COLORS.map((cid) => {
+                                        const cToken = siteHighlightColors[cid];
+                                        return (
+                                          <button
+                                            key={cid}
+                                            type="button"
+                                            onClick={() => {
+                                              setColorDraft(cid);
+                                              setStyleDraft({
+                                                styleId: undefined,
+                                                purposeLabel: cToken.label,
+                                                customColor: undefined,
+                                                keepSnapshot: false,
+                                              });
+                                            }}
+                                            style={{
+                                              backgroundColor: cToken.swatch,
+                                              outline:
+                                                !styleDraft.keepSnapshot &&
+                                                colorDraft === cid
+                                                  ? '2px solid var(--site-ink)'
+                                                  : 'none',
+                                              outlineOffset: '2px',
+                                            }}
+                                            className="h-7 w-7 sm:h-5 sm:w-5 rounded-full"
+                                            aria-label={cToken.label}
+                                          />
+                                        );
+                                      })}
                                 </div>
                                 <textarea
                                   value={noteDraft}

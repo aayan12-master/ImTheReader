@@ -28,6 +28,8 @@ import {
   READING_THEME_ORDER,
   getFontCss,
 } from '../themes/readingThemes';
+import { resolveCustomColorVisuals } from '../books/highlightStyles';
+import { HighlightStylesSection } from '../components/settings/HighlightStylesSection';
 import { formatBytes, getLocalDateKey } from '../utils/format';
 
 export const SettingsPage: React.FC = () => {
@@ -38,6 +40,8 @@ export const SettingsPage: React.FC = () => {
     updateReaderSettings,
     updateAccessibility,
     updateGoals,
+    setHighlightStyles,
+    resetHighlightStyles,
     setWebsiteAppearance,
     resetReaderDefaults,
     restorePreferences,
@@ -215,7 +219,7 @@ export const SettingsPage: React.FC = () => {
   const r = settings.reader;
 
   return (
-    <div className="page-container space-y-10 max-w-4xl">
+    <div className="page-container space-y-10 max-w-5xl mx-auto">
       <header className="border-b border-[var(--site-border)] pb-5">
         <h1 className="font-editorial text-2xl sm:text-3xl font-semibold tracking-tight">
           Settings
@@ -325,7 +329,7 @@ export const SettingsPage: React.FC = () => {
           <button
             type="button"
             onClick={resetReaderDefaults}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--site-charcoal)] hover:text-[var(--site-ink)]"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--site-charcoal)] hover:text-[var(--site-ink)] min-h-[44px] sm:min-h-0 self-start sm:self-auto"
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset reader defaults
           </button>
@@ -393,12 +397,22 @@ export const SettingsPage: React.FC = () => {
             Books must be read as deliberately and reservedly as they were
             written.{' '}
             <mark
-              style={{
-                backgroundColor:
-                  readingThemeTokens.highlightColors.terracotta.bg,
-                color: readingThemeTokens.primaryText,
-                borderBottom: `2px solid ${readingThemeTokens.highlightColors.terracotta.border}`,
-              }}
+              style={(() => {
+                const firstStyle = settings.highlightStyles[0];
+                const vis = firstStyle
+                  ? resolveCustomColorVisuals(
+                      firstStyle.color,
+                      firstStyle.label,
+                      readingThemeTokens
+                    )
+                  : readingThemeTokens.highlightColors.terracotta;
+                return {
+                  backgroundColor: vis.bg,
+                  color: vis.text,
+                  borderBottom: `2px solid ${vis.border}`,
+                  borderRadius: '2px',
+                };
+              })()}
               className="px-0.5"
             >
               A calm page invites unhurried attention
@@ -577,6 +591,14 @@ export const SettingsPage: React.FC = () => {
         </div>
       </section>
 
+      {/* Customizable Highlight Colors & Purpose Labels */}
+      <HighlightStylesSection
+        styles={settings.highlightStyles}
+        readingThemeTokens={readingThemeTokens}
+        onChange={setHighlightStyles}
+        onResetDefaults={resetHighlightStyles}
+      />
+
       {/* Reading Preferences & Accessibility */}
       <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="rounded-2xl border border-[var(--site-border)] bg-[var(--site-surface)] p-4 sm:p-6 space-y-4">
@@ -733,6 +755,10 @@ export const SettingsPage: React.FC = () => {
           <p className="mt-1.5 text-xs leading-relaxed text-[var(--site-charcoal)]">
             Your backup contains reading metadata, bookmarks, highlights, notes
             and preferences. It does not contain your actual ebook files.
+          </p>
+          <p className="mt-1 text-xs text-[var(--site-muted)]">
+            Custom highlight styles and purpose labels are preserved with your
+            preferences and highlight metadata.
           </p>
           <p className="mt-1 text-xs text-[var(--site-muted)]">
             Exported backup files stay strictly on your device and never leave
@@ -1034,7 +1060,7 @@ export const SettingsPage: React.FC = () => {
                   (restoreAnalysis.matched.length === 0 &&
                     !restorePreferencesChoice)
                 }
-                className="w-full sm:w-auto justify-center inline-flex items-center rounded-xl bg-[var(--site-terracotta)] px-4 py-2.5 min-h-[44px] sm:min-h-0 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                className="w-full sm:w-auto justify-center inline-flex items-center rounded-xl bg-[var(--site-ink)] px-4 py-2.5 min-h-[44px] sm:min-h-0 text-xs font-medium text-[var(--site-surface)] hover:opacity-90 disabled:opacity-50"
               >
                 {backupBusy === 'restore'
                   ? 'Restoring Metadata…'
@@ -1132,7 +1158,7 @@ export const SettingsPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
-              className="inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-medium text-[var(--site-orange)] hover:bg-[var(--site-orange)]/10"
+              className="inline-flex items-center gap-2 rounded-xl px-4 py-2.5 min-h-[44px] sm:min-h-0 text-xs font-medium text-[var(--site-orange)] hover:bg-[var(--site-orange)]/10"
             >
               <Trash2 className="h-4 w-4 shrink-0" />
               Clear All Library Data

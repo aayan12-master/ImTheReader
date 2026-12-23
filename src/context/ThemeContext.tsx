@@ -9,11 +9,13 @@ import React, {
 import type {
   AccessibilitySettings,
   AppSettings,
+  HighlightStyle,
   ReaderSettings,
   ReadingGoals,
   ReadingThemeTokens,
   WebsiteAppearance,
 } from '../types';
+import { DEFAULT_HIGHLIGHT_STYLES } from '../books/highlightStyles';
 import {
   DEFAULT_APP_SETTINGS,
   DEFAULT_READER_SETTINGS,
@@ -31,6 +33,8 @@ interface ThemeContextValue {
   updateReaderSettings: (patch: Partial<ReaderSettings>) => void;
   updateAccessibility: (patch: Partial<AccessibilitySettings>) => void;
   updateGoals: (patch: Partial<ReadingGoals>) => void;
+  setHighlightStyles: (styles: HighlightStyle[]) => void;
+  resetHighlightStyles: () => void;
   setWebsiteAppearance: (appearance: WebsiteAppearance) => void;
   resetReaderDefaults: () => void;
   restorePreferences: (next: AppSettings) => void;
@@ -112,6 +116,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
     }));
   }, []);
 
+  const setHighlightStyles = useCallback((styles: HighlightStyle[]) => {
+    setSettings((prev) => ({
+      ...prev,
+      highlightStyles: styles,
+    }));
+  }, []);
+
+  const resetHighlightStyles = useCallback(() => {
+    setSettings((prev) => ({
+      ...prev,
+      highlightStyles: DEFAULT_HIGHLIGHT_STYLES.map((s) => ({ ...s })),
+    }));
+  }, []);
+
   const setWebsiteAppearance = useCallback((appearance: WebsiteAppearance) => {
     setSettings((prev) => ({ ...prev, websiteAppearance: appearance }));
   }, []);
@@ -143,6 +161,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       updateReaderSettings,
       updateAccessibility,
       updateGoals,
+      setHighlightStyles,
+      resetHighlightStyles,
       setWebsiteAppearance,
       resetReaderDefaults,
       restorePreferences,
@@ -155,6 +175,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       updateReaderSettings,
       updateAccessibility,
       updateGoals,
+      setHighlightStyles,
+      resetHighlightStyles,
       setWebsiteAppearance,
       resetReaderDefaults,
       restorePreferences,

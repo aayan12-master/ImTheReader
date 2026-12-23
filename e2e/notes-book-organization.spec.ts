@@ -169,7 +169,7 @@ test.describe('Step 3 — Book-Specific Notes & Highlights Organization', () => 
       p.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
     });
     await expect(popover).toBeVisible();
-    await popover.getByRole('button', { name: 'Highlight Sage' }).click();
+    await popover.getByRole('button', { name: 'Highlight Personal Note' }).click();
     await popover.getByRole('button', { name: 'Save Highlight' }).click();
     await expect(popover).toBeHidden();
 

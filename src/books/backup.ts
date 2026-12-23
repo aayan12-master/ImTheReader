@@ -29,6 +29,12 @@ import {
 } from '../themes/readingThemes';
 import { findDuplicateBookmark } from './bookmarks';
 import { computeSha256Hex, isValidSha256Hex } from './fingerprint';
+import {
+  DEFAULT_HIGHLIGHT_STYLES,
+  isValidHexColor,
+  sanitizeHexColor,
+  sanitizeHighlightStyles,
+} from './highlightStyles';
 import { parseTxtBook, type ParsedTxtBook } from './txtParser';
 
 export const BACKUP_APP_ID = 'ImTheReader';
@@ -72,6 +78,9 @@ export type BackupHighlightAnchor =
 export interface BackupHighlightEntry {
   id: string;
   color: HighlightColorId;
+  customColor?: string;
+  styleId?: string;
+  purposeLabel?: string;
   note: string;
   createdAt: string;
   updatedAt: string;
@@ -370,6 +379,10 @@ export function sanitizePreferences(
     reader,
     accessibility,
     goals,
+    highlightStyles: sanitizeHighlightStyles(
+      obj.highlightStyles,
+      fallback.highlightStyles ?? DEFAULT_HIGHLIGHT_STYLES
+    ),
   };
 }
 
@@ -471,6 +484,15 @@ export async function buildBackupPayload(params: {
       bookHighlights.push({
         id: hl.id,
         color: hl.color,
+        ...(hl.customColor && isValidHexColor(hl.customColor)
+          ? { customColor: sanitizeHexColor(hl.customColor) }
+          : {}),
+        ...(typeof hl.styleId === 'string' && hl.styleId.trim()
+          ? { styleId: hl.styleId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof hl.purposeLabel === 'string' && hl.purposeLabel.trim()
+          ? { purposeLabel: hl.purposeLabel.trim().slice(0, 40) }
+          : {}),
         note: hl.note ?? '',
         createdAt: toIsoTimestamp(hl.createdAt) ?? new Date().toISOString(),
         updatedAt:
@@ -759,6 +781,15 @@ export function parseAndValidateBackup(rawText: string): ImTheReaderBackupV1 {
       highlights.push({
         id,
         color,
+        ...(isValidHexColor(hl.customColor)
+          ? { customColor: sanitizeHexColor(hl.customColor) }
+          : {}),
+        ...(typeof hl.styleId === 'string' && hl.styleId.trim()
+          ? { styleId: hl.styleId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof hl.purposeLabel === 'string' && hl.purposeLabel.trim()
+          ? { purposeLabel: hl.purposeLabel.trim().slice(0, 40) }
+          : {}),
         note: typeof hl.note === 'string' ? hl.note : '',
         createdAt: createdIso,
         updatedAt: updatedIso,
@@ -1212,6 +1243,9 @@ export async function hydrateRestoredHighlights(params: {
           quote,
           note: hl.note,
           color: hl.color,
+          ...(hl.customColor ? { customColor: hl.customColor } : {}),
+          ...(hl.styleId ? { styleId: hl.styleId } : {}),
+          ...(hl.purposeLabel ? { purposeLabel: hl.purposeLabel } : {}),
           createdAt,
           updatedAt,
           cfiRange: hl.anchor.cfiRange,
@@ -1233,6 +1267,9 @@ export async function hydrateRestoredHighlights(params: {
           quote,
           note: hl.note,
           color: hl.color,
+          ...(hl.customColor ? { customColor: hl.customColor } : {}),
+          ...(hl.styleId ? { styleId: hl.styleId } : {}),
+          ...(hl.purposeLabel ? { purposeLabel: hl.purposeLabel } : {}),
           createdAt,
           updatedAt,
           chapterIndex: hl.anchor.chapterIndex,

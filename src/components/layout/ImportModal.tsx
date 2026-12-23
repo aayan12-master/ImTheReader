@@ -69,6 +69,15 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     }
   }, [open, initialFiles, handleFiles]);
 
+  React.useEffect(() => {
+    if (!open || isImporting) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, isImporting, onClose]);
+
   if (!open) return null;
 
   const onDrop = (e: React.DragEvent) => {
@@ -108,7 +117,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close import dialog"
-            className="rounded-lg p-2 text-[var(--site-charcoal)] hover:bg-[var(--site-hover)] hover:text-[var(--site-ink)] transition-colors"
+            className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg text-[var(--site-charcoal)] hover:bg-[var(--site-hover)] hover:text-[var(--site-ink)] transition-colors shrink-0"
           >
             <X className="h-5 w-5" />
           </button>

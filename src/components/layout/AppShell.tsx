@@ -51,6 +51,18 @@ export const AppShell: React.FC<AppShellProps> = ({
     mainScrollRef.current?.scrollTo({ top: 0, behavior: 'auto' });
   }, [route]);
 
+  useEffect(() => {
+    if (!tabletMenuOpen && !mobileMoreOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTabletMenuOpen(false);
+        setMobileMoreOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tabletMenuOpen, mobileMoreOpen]);
+
   const navItems: NavItem[] = useMemo(
     () => [
       {
@@ -187,6 +199,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
+            aria-expanded={!sidebarCollapsed}
             aria-label={
               sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation'
             }
@@ -293,6 +306,9 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Tablet Slide-Over Navigation Drawer (768px - 1023px) */}
       {tabletMenuOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
           className="fixed inset-0 z-50 hidden md:flex lg:hidden bg-black/40"
           onClick={() => setTabletMenuOpen(false)}
         >
@@ -313,7 +329,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 type="button"
                 onClick={() => setTabletMenuOpen(false)}
                 aria-label="Close navigation menu"
-                className="p-2 rounded-lg hover:bg-[var(--site-hover)]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg hover:bg-[var(--site-hover)]"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -468,6 +484,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             onClick={() => setMobileMoreOpen((v) => !v)}
+            aria-label="More options"
             aria-expanded={mobileMoreOpen}
             className={`min-w-0 w-full flex flex-col items-center justify-center gap-0.5 sm:gap-1 min-h-[44px] px-0.5 text-[11px] font-medium ${
               route.name === 'settings' || mobileMoreOpen
@@ -484,6 +501,9 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Mobile "More" Sheet (Stats & Settings & Import) */}
       {mobileMoreOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="More in ImTheReader"
           className="md:hidden fixed inset-0 z-50 bg-black/40 flex items-end"
           onClick={() => setMobileMoreOpen(false)}
         >
@@ -499,7 +519,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 type="button"
                 onClick={() => setMobileMoreOpen(false)}
                 aria-label="Close menu"
-                className="p-2 rounded-lg"
+                className="inline-flex h-11 w-11 items-center justify-center rounded-lg hover:bg-[var(--site-hover)]"
               >
                 <X className="h-5 w-5" />
               </button>

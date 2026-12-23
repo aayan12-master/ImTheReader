@@ -17,13 +17,14 @@ import type {
   BookLocation,
   BookRecord,
   Highlight,
-  HighlightColorId,
   ReaderNavigationRequest,
   ReaderSettings,
   ReadingThemeTokens,
   SearchMatch,
   TocItem,
 } from '../../types';
+import { resolveHighlightVisuals } from '../../books/highlightStyles';
+import type { HighlightTooltipInfo } from './HighlightLabelTooltip';
 import {
   COLUMN_WIDTH_MAP,
   getFontCss,
@@ -127,6 +128,7 @@ interface EpubReaderViewProps {
     percentage: number;
   }) => void;
   onClickHighlight: (highlight: Highlight, rect: { x: number; y: number }) => void;
+  onHoverHighlight?: (info: HighlightTooltipInfo | null) => void;
   onTapToggleChrome: (pointerType?: string) => void;
   onSurfaceClick?: () => void;
   onBeforeKeyTurn?: () => void;
@@ -580,6 +582,7 @@ export const EpubReaderView = React.memo(
       onCacheLocations,
       onSelectText,
       onClickHighlight,
+      onHoverHighlight,
       onTapToggleChrome,
       onSurfaceClick,
       onBeforeKeyTurn,
@@ -611,8 +614,9 @@ export const EpubReaderView = React.memo(
       bookRecord.progress.percentage ?? 0
     );
     const appliedHighlightIdsRef = useRef<
-      Map<string, { cfi: string; color: HighlightColorId; isDark: boolean }>
+      Map<string, { cfi: string; colorKey: string; isDark: boolean }>
     >(new Map());
+    const hoveredHighlightIdRef = useRef<string | null>(null);
     const layoutRevisionRef = useRef(0);
     const activeRealignRevRef = useRef(0);
     const navRevisionRef = useRef(0);
@@ -659,9 +663,18 @@ export const EpubReaderView = React.memo(
     onInternalLinkNavigateRef.current = onInternalLinkNavigate;
     const onSelectionClearedRef = useRef(onSelectionCleared);
     onSelectionClearedRef.current = onSelectionCleared;
+    const onHoverHighlightRef = useRef(onHoverHighlight);
+    onHoverHighlightRef.current = onHoverHighlight;
+    const clearHoveredHighlight = useCallback(() => {
+      if (hoveredHighlightIdRef.current !== null) {
+        hoveredHighlightIdRef.current = null;
+        onHoverHighlightRef.current?.(null);
+      }
+    }, []);
     const lastMarkClickRef = useRef(0);
     const isPointerSelectingRef = useRef(false);
     const pendingTurnDirRef = useRef<PageTurnDirection | null>(null);
+    const lastRepeatTurnAtRef = useRef(0);
     const isPaginated = readerSettings.epubFlow === 'paginated';
     const cancelScheduledRealign = useCallback(() => {
       window.clearTimeout(realignTimerRef.current);
@@ -708,9 +721,19 @@ export const EpubReaderView = React.memo(
       []
     );
 
-    const { stageRef, turnState, triggerTurn } = usePageTurnTransition(isPaginated);
+    const { stageRef, creaseRef, triggerTurn } = usePageTurnTransition(isPaginated);
     const triggerTurnRef = useRef(triggerTurn);
     triggerTurnRef.current = triggerTurn;
+    const clearPulseOverlay = useCallback(() => {
+      activePulseCleanupRef.current?.();
+      activePulseCleanupRef.current = null;
+    }, []);
+    const performPageTurnRef = useRef<
+      (
+        dir: PageTurnDirection,
+        options?: { fromIframeOrSwipe?: boolean; isRepeat?: boolean }
+      ) => void
+    >(() => undefined);
     const stageSwipeRef = useRef(
       createUnifiedSwipeController({
         isEnabled: () => settingsRef.current.epubFlow === 'paginated',
@@ -723,26 +746,10 @@ export const EpubReaderView = React.memo(
           }
         },
         onSwipe: (swipeDir) => {
-          if (!renditionRef.current) return;
-          cancelScheduledRealign();
-          navRevisionRef.current += 1;
-          isRealigningRef.current = false;
-          pendingAnchorCfiRef.current = undefined;
-          resizeAnchorCfiRef.current = undefined;
-          pendingTurnDirRef.current = swipeDir;
-          clearPulseOverlay();
-          clearIframeSelection(renditionRef.current);
-          onBeforeKeyTurnRef.current?.();
-          if (swipeDir === 'next') void renditionRef.current.next();
-          else void renditionRef.current.prev();
+          performPageTurnRef.current(swipeDir, { fromIframeOrSwipe: true });
         },
       })
     );
-
-    const clearPulseOverlay = useCallback(() => {
-      activePulseCleanupRef.current?.();
-      activePulseCleanupRef.current = null;
-    }, []);
 
     const [ready, setReady] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
@@ -931,12 +938,15 @@ export const EpubReaderView = React.memo(
           }
           currentMap.clear();
         } else {
-          // Remove deleted, recolored, or theme-polarity-changed annotations in O(1)
+          // Remove deleted, recolored, relabeled, or theme-polarity-changed annotations in O(1)
           for (const [id, meta] of Array.from(currentMap.entries())) {
             const match = incomingMap.get(id);
+            const matchKey = match
+              ? `${match.color}|${match.customColor ?? ''}|${match.purposeLabel ?? ''}`
+              : '';
             if (
               !match ||
-              match.color !== meta.color ||
+              matchKey !== meta.colorKey ||
               meta.isDark !== currentIsDark
             ) {
               try {
@@ -953,7 +963,8 @@ export const EpubReaderView = React.memo(
         // Add missing highlights from canonical CFI anchors
         for (const hl of incoming) {
           if (!hl.cfiRange || currentMap.has(hl.id)) continue;
-          const swatch = tokensRef.current.highlightColors[hl.color];
+          const visuals = resolveHighlightVisuals(hl, tokensRef.current);
+          const colorKey = `${hl.color}|${hl.customColor ?? ''}|${hl.purposeLabel ?? ''}`;
           try {
             rendition.annotations.add(
               'highlight',
@@ -964,14 +975,14 @@ export const EpubReaderView = React.memo(
               },
               'imthereader-hl',
               {
-                fill: swatch.swatch,
-                'fill-opacity': currentIsDark ? '0.32' : '0.38',
+                fill: visuals.swatch,
+                'fill-opacity': currentIsDark ? '0.32' : '0.34',
                 'mix-blend-mode': currentIsDark ? 'screen' : 'multiply',
               }
             );
             currentMap.set(hl.id, {
               cfi: hl.cfiRange,
-              color: hl.color,
+              colorKey,
               isDark: currentIsDark,
             });
             didMutate = true;
@@ -2035,17 +2046,7 @@ export const EpubReaderView = React.memo(
               isEnabled: () => settingsRef.current.epubFlow === 'paginated',
               getSelection: () => contents.window?.getSelection?.() ?? null,
               onSwipe: (swipeDir) => {
-                cancelScheduledRealign();
-                navRevisionRef.current += 1;
-                isRealigningRef.current = false;
-                pendingAnchorCfiRef.current = undefined;
-                resizeAnchorCfiRef.current = undefined;
-                pendingTurnDirRef.current = swipeDir;
-                clearPulseOverlay();
-                clearIframeSelection(rendition);
-                onBeforeKeyTurnRef.current?.();
-                if (swipeDir === 'next') void rendition.next();
-                else void rendition.prev();
+                performPageTurnRef.current(swipeDir, { fromIframeOrSwipe: true });
               },
             });
 
@@ -2069,17 +2070,10 @@ export const EpubReaderView = React.memo(
                 !e.altKey
               ) {
                 e.preventDefault();
-                cancelScheduledRealign();
-                navRevisionRef.current += 1;
-                isRealigningRef.current = false;
-                pendingAnchorCfiRef.current = undefined;
-                resizeAnchorCfiRef.current = undefined;
-                pendingTurnDirRef.current =
-                  settingsRef.current.epubFlow === 'paginated' ? 'next' : null;
-                clearPulseOverlay();
-                clearIframeSelection(rendition);
-                onBeforeKeyTurnRef.current?.();
-                void rendition.next();
+                performPageTurnRef.current('next', {
+                  fromIframeOrSwipe: true,
+                  isRepeat: e.repeat,
+                });
               } else if (
                 (e.key === 'ArrowLeft' || e.key === 'PageUp') &&
                 !e.shiftKey &&
@@ -2088,36 +2082,25 @@ export const EpubReaderView = React.memo(
                 !e.altKey
               ) {
                 e.preventDefault();
-                cancelScheduledRealign();
-                navRevisionRef.current += 1;
-                isRealigningRef.current = false;
-                pendingAnchorCfiRef.current = undefined;
-                resizeAnchorCfiRef.current = undefined;
-                pendingTurnDirRef.current =
-                  settingsRef.current.epubFlow === 'paginated' ? 'prev' : null;
-                clearPulseOverlay();
-                clearIframeSelection(rendition);
-                onBeforeKeyTurnRef.current?.();
-                void rendition.prev();
+                performPageTurnRef.current('prev', {
+                  fromIframeOrSwipe: true,
+                  isRepeat: e.repeat,
+                });
               } else if (
                 e.key === ' ' &&
                 !e.ctrlKey &&
                 !e.metaKey &&
                 !e.altKey
               ) {
-                clearIframeSelection(rendition);
-                onBeforeKeyTurnRef.current?.();
                 if (settingsRef.current.epubFlow === 'paginated') {
                   e.preventDefault();
-                  cancelScheduledRealign();
-                  navRevisionRef.current += 1;
-                  isRealigningRef.current = false;
-                  pendingAnchorCfiRef.current = undefined;
-                  resizeAnchorCfiRef.current = undefined;
-                  clearPulseOverlay();
-                  pendingTurnDirRef.current = e.shiftKey ? 'prev' : 'next';
-                  if (e.shiftKey) void rendition.prev();
-                  else void rendition.next();
+                  performPageTurnRef.current(e.shiftKey ? 'prev' : 'next', {
+                    fromIframeOrSwipe: true,
+                    isRepeat: e.repeat,
+                  });
+                } else {
+                  clearIframeSelection(rendition);
+                  onBeforeKeyTurnRef.current?.();
                 }
               } else if (
                 (e.key === 't' || e.key === 'T') &&
@@ -2135,12 +2118,89 @@ export const EpubReaderView = React.memo(
             };
 
             const onDocPointerMove = (e: PointerEvent) => {
-              if (e.pointerType && e.pointerType !== 'mouse') return;
+              if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') {
+                return;
+              }
               const iframe = container.querySelector('iframe');
               const rect = iframe?.getBoundingClientRect();
               const parentY = rect ? rect.top + e.clientY : e.clientY;
               const parentX = rect ? rect.left + e.clientX : e.clientX;
-              onPointerEdgeMoveRef.current?.(parentY, parentX);
+              if (e.pointerType === 'mouse' || !e.pointerType) {
+                onPointerEdgeMoveRef.current?.(parentY, parentX);
+              }
+
+              // Hover purpose-label hit-testing against active view's tight highlight rects
+              if (isPointerSelectingRef.current || highlightsRef.current.length === 0) {
+                clearHoveredHighlight();
+                return;
+              }
+              const activeDoc = contents.document;
+              const views = getRenditionViews(rendition);
+              let hitInfo: HighlightTooltipInfo | null = null;
+              for (const view of views) {
+                if (view.contents?.document !== activeDoc || !view.highlights) continue;
+                const entries = Object.entries(view.highlights);
+                for (let i = entries.length - 1; i >= 0; i--) {
+                  const [cfiRange, entry] = entries[i];
+                  const mark = entry?.mark;
+                  if (!mark?.range) continue;
+                  try {
+                    const bounds = mark.range.getBoundingClientRect();
+                    if (
+                      e.clientX < bounds.left - 2 ||
+                      e.clientX > bounds.right + 2 ||
+                      e.clientY < bounds.top - 2 ||
+                      e.clientY > bounds.bottom + 2
+                    ) {
+                      continue;
+                    }
+                    const rects =
+                      typeof mark.filteredRanges === 'function'
+                        ? mark.filteredRanges()
+                        : activeDoc.body
+                        ? extractTextNodeClientRects(activeDoc.body, mark.range, activeDoc)
+                        : Array.from(mark.range.getClientRects());
+                    const matchedRect = rects.find(
+                      (r) =>
+                        e.clientX >= r.left - 1 &&
+                        e.clientX <= r.right + 1 &&
+                        e.clientY >= r.top - 1 &&
+                        e.clientY <= r.bottom + 1
+                    );
+                    if (!matchedRect) continue;
+                    const found = highlightsRef.current.find(
+                      (h) => h.cfiRange === cfiRange
+                    );
+                    if (!found) continue;
+                    const vis = resolveHighlightVisuals(found, tokensRef.current);
+                    hitInfo = {
+                      highlightId: found.id,
+                      label: vis.label,
+                      swatch: vis.swatch,
+                      border: vis.border,
+                      x: (rect ? rect.left : 0) + matchedRect.left + matchedRect.width / 2,
+                      y: (rect ? rect.top : 0) + matchedRect.top,
+                      bottom: (rect ? rect.top : 0) + matchedRect.bottom,
+                    };
+                    break;
+                  } catch {
+                    // Ignore detached range during chapter unload
+                  }
+                }
+                if (hitInfo) break;
+              }
+              if (hitInfo) {
+                if (hoveredHighlightIdRef.current !== hitInfo.highlightId) {
+                  hoveredHighlightIdRef.current = hitInfo.highlightId;
+                  onHoverHighlightRef.current?.(hitInfo);
+                }
+              } else {
+                clearHoveredHighlight();
+              }
+            };
+
+            const onDocPointerLeave = () => {
+              clearHoveredHighlight();
             };
 
             let selDebounceTimer = 0;
@@ -2310,9 +2370,9 @@ export const EpubReaderView = React.memo(
               finishMouseSelectionFromEvent();
             };
 
-            const onDocPointerCancelCapture = () => {
+            const onDocPointerCancelCapture = (e: PointerEvent) => {
               isPointerSelectingRef.current = false;
-              swipeCtrl.onPointerCancel();
+              swipeCtrl.onPointerCancel(e);
               onContentPointerEndRef.current?.();
             };
 
@@ -2470,6 +2530,7 @@ export const EpubReaderView = React.memo(
 
             doc.addEventListener('keydown', onDocKeyDown);
             doc.addEventListener('pointermove', onDocPointerMove);
+            doc.addEventListener('pointerleave', onDocPointerLeave);
             doc.addEventListener('selectionchange', onDocSelectionChange);
             doc.addEventListener('pointerdown', onDocPointerDownCapture, true);
             doc.addEventListener('pointermove', onDocPointerMoveCapture, true);
@@ -2506,6 +2567,7 @@ export const EpubReaderView = React.memo(
               window.cancelAnimationFrame(selRafId);
               doc.removeEventListener('keydown', onDocKeyDown);
               doc.removeEventListener('pointermove', onDocPointerMove);
+              doc.removeEventListener('pointerleave', onDocPointerLeave);
               doc.removeEventListener('selectionchange', onDocSelectionChange);
               doc.removeEventListener('pointerdown', onDocPointerDownCapture, true);
               doc.removeEventListener('pointermove', onDocPointerMoveCapture, true);
@@ -2525,6 +2587,7 @@ export const EpubReaderView = React.memo(
               doc.removeEventListener('click', onDocLinkClickCapture, true);
               doc.removeEventListener('click', onDocClick);
               onSelectionActivityChangeRef.current?.(false);
+              clearHoveredHighlight();
               iframeCleanups.delete(cleanupListeners);
             };
             iframeCleanups.add(cleanupListeners);
@@ -2975,32 +3038,116 @@ export const EpubReaderView = React.memo(
       };
     }, [ready, realignRenditionLayout, captureLiveVisibleCfi]);
 
+    const performPageTurn = useCallback(
+      (
+        dir: PageTurnDirection,
+        options?: { fromIframeOrSwipe?: boolean; isRepeat?: boolean }
+      ) => {
+        const rendition = renditionRef.current;
+        if (!rendition) return;
+
+        if (options?.isRepeat) {
+          const now = Date.now();
+          if (now - lastRepeatTurnAtRef.current < 180) return;
+          lastRepeatTurnAtRef.current = now;
+        }
+
+        const paginated = settingsRef.current.epubFlow === 'paginated';
+        const manager = (
+          rendition as unknown as {
+            manager?: {
+              views?: {
+                length: number;
+                first?: () => { section?: { prev?: () => unknown } } | undefined;
+                last?: () => { section?: { next?: () => unknown } } | undefined;
+              };
+              container?: HTMLElement;
+              layout?: { delta?: number };
+              settings?: { axis?: string; direction?: string };
+            };
+          }
+        ).manager;
+
+        let turnKind: 'blocked' | 'same-section' | 'cross-section' =
+          'cross-section';
+        if (manager?.views && manager.views.length > 0) {
+          const firstView = manager.views.first?.();
+          const lastView = manager.views.last?.();
+          const hasAdjacent =
+            dir === 'next'
+              ? Boolean(lastView?.section?.next?.())
+              : Boolean(firstView?.section?.prev?.());
+
+          if (
+            paginated &&
+            manager.settings?.axis === 'horizontal' &&
+            manager.settings?.direction !== 'rtl' &&
+            manager.container &&
+            (manager.layout?.delta ?? 0) > 0
+          ) {
+            const scroller = manager.container;
+            const delta = manager.layout!.delta!;
+            if (dir === 'next') {
+              const left = scroller.scrollLeft + scroller.offsetWidth + delta;
+              turnKind =
+                left <= scroller.scrollWidth
+                  ? 'same-section'
+                  : hasAdjacent
+                  ? 'cross-section'
+                  : 'blocked';
+            } else {
+              turnKind =
+                scroller.scrollLeft > 1
+                  ? 'same-section'
+                  : hasAdjacent
+                  ? 'cross-section'
+                  : 'blocked';
+            }
+          } else if (!hasAdjacent && !paginated) {
+            turnKind = 'blocked';
+          }
+        }
+
+        if (turnKind === 'blocked') return;
+
+        cancelScheduledRealign();
+        navRevisionRef.current += 1;
+        isRealigningRef.current = false;
+        pendingAnchorCfiRef.current = undefined;
+        resizeAnchorCfiRef.current = undefined;
+        clearPulseOverlay();
+        clearHoveredHighlight();
+        clearIframeSelection(rendition);
+        if (options?.fromIframeOrSwipe) {
+          onBeforeKeyTurnRef.current?.();
+        }
+
+        if (paginated) {
+          if (turnKind === 'same-section') {
+            pendingTurnDirRef.current = null;
+            triggerTurnRef.current(dir);
+          } else {
+            pendingTurnDirRef.current = dir;
+          }
+        } else {
+          pendingTurnDirRef.current = null;
+        }
+
+        if (dir === 'next') void rendition.next();
+        else void rendition.prev();
+      },
+      [cancelScheduledRealign, clearIframeSelection, clearPulseOverlay]
+    );
+    performPageTurnRef.current = performPageTurn;
+
     useImperativeHandle(
       ref,
       () => ({
         prev: () => {
-          cancelScheduledRealign();
-          navRevisionRef.current += 1;
-          isRealigningRef.current = false;
-          pendingAnchorCfiRef.current = undefined;
-          resizeAnchorCfiRef.current = undefined;
-          pendingTurnDirRef.current =
-            settingsRef.current.epubFlow === 'paginated' ? 'prev' : null;
-          clearPulseOverlay();
-          clearIframeSelection();
-          void renditionRef.current?.prev();
+          performPageTurn('prev');
         },
         next: () => {
-          cancelScheduledRealign();
-          navRevisionRef.current += 1;
-          isRealigningRef.current = false;
-          pendingAnchorCfiRef.current = undefined;
-          resizeAnchorCfiRef.current = undefined;
-          pendingTurnDirRef.current =
-            settingsRef.current.epubFlow === 'paginated' ? 'next' : null;
-          clearPulseOverlay();
-          clearIframeSelection();
-          void renditionRef.current?.next();
+          performPageTurn('next');
         },
         goToCfiOrTarget: (
           target: string,
@@ -3095,7 +3242,7 @@ export const EpubReaderView = React.memo(
         return matches;
       },
     }),
-    [clearIframeSelection, clearPulseOverlay, navigateToTarget]
+    [clearHoveredHighlight, clearIframeSelection, navigateToTarget, performPageTurn]
   );
 
     const colMaxWidth = COLUMN_WIDTH_MAP[readerSettings.columnWidth].maxWidthPx;
@@ -3133,7 +3280,7 @@ export const EpubReaderView = React.memo(
             onPointerDown={(e) => stageSwipeRef.current.onPointerDown(e)}
             onPointerMove={(e) => stageSwipeRef.current.onPointerMove(e)}
             onPointerUp={(e) => stageSwipeRef.current.onPointerUp(e)}
-            onPointerCancel={() => stageSwipeRef.current.onPointerCancel()}
+            onPointerCancel={(e) => stageSwipeRef.current.onPointerCancel(e)}
             onTouchStart={(e) => stageSwipeRef.current.onTouchStart(e)}
             onTouchMove={(e) => stageSwipeRef.current.onTouchMove(e)}
             onTouchEnd={(e) => stageSwipeRef.current.onTouchEnd(e)}
@@ -3150,15 +3297,12 @@ export const EpubReaderView = React.memo(
             }`}
           />
         </div>
-        {turnState && isPaginated && (
+        {isPaginated && (
           <div
-            key={turnState.seq}
+            ref={creaseRef}
             aria-hidden="true"
-            className={`imthereader-page-crease ${
-              turnState.dir === 'next'
-                ? 'imthereader-page-crease-next'
-                : 'imthereader-page-crease-prev'
-            }`}
+            className="imthereader-page-crease"
+            style={{ opacity: 0, display: 'none' }}
           />
         )}
       </div>

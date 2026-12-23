@@ -24,11 +24,11 @@ import type {
   BookLocation,
   Bookmark,
   Highlight,
-  HighlightColorId,
   ReaderNavigationRequest,
   SearchMatch,
   TocItem,
 } from '../types';
+import { resolveHighlightVisuals } from '../books/highlightStyles';
 import {
   DUPLICATE_BOOKMARK_MESSAGE,
   findDuplicateBookmark,
@@ -58,8 +58,13 @@ import {
 import { ReaderSettingsPanel } from '../components/reader/ReaderSettingsPanel';
 import {
   HighlightPopover,
+  type SaveHighlightPayload,
   type SelectionDraft,
 } from '../components/reader/HighlightPopover';
+import {
+  HighlightLabelTooltip,
+  type HighlightTooltipInfo,
+} from '../components/reader/HighlightLabelTooltip';
 import { useImmersiveReaderUI } from '../hooks/useImmersiveReaderUI';
 import {
   exitDocumentFullscreen,
@@ -155,6 +160,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const [editingHighlight, setEditingHighlight] = useState<Highlight | null>(
     null
   );
+  const [hoveredHighlight, setHoveredHighlight] =
+    useState<HighlightTooltipInfo | null>(null);
   const [navHistory, setNavHistory] = useState<EpubNavHistoryEntry[]>([]);
 
   const {
@@ -538,6 +545,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     setSelectionDraft(null);
     setEditingHighlight(null);
     setPendingMeta(null);
+    setHoveredHighlight(null);
   }, [clearSelectionOverlay]);
 
   const markPopoverDismissedOnPointer = useCallback(() => {
@@ -678,6 +686,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const handlePrev = useCallback(() => {
     if (!book) return;
     dismissSelectionDraft();
+    setHoveredHighlight(null);
     if (book.format === 'epub') epubRef.current?.prev();
     else if (book.format === 'txt') txtRef.current?.prev();
   }, [book, dismissSelectionDraft]);
@@ -685,9 +694,12 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const handleNext = useCallback(() => {
     if (!book) return;
     dismissSelectionDraft();
+    setHoveredHighlight(null);
     if (book.format === 'epub') epubRef.current?.next();
     else if (book.format === 'txt') txtRef.current?.next();
   }, [book, dismissSelectionDraft]);
+
+  const lastRepeatTurnAtRef = useRef(0);
 
   // Keyboard navigation & immersive controls shortcuts
   useEffect(() => {
@@ -715,6 +727,11 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         !e.altKey
       ) {
         e.preventDefault();
+        if (e.repeat) {
+          const now = Date.now();
+          if (now - lastRepeatTurnAtRef.current < 180) return;
+          lastRepeatTurnAtRef.current = now;
+        }
         handleNext();
       } else if (
         (e.key === 'ArrowLeft' || e.key === 'PageUp') &&
@@ -724,6 +741,11 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         !e.altKey
       ) {
         e.preventDefault();
+        if (e.repeat) {
+          const now = Date.now();
+          if (now - lastRepeatTurnAtRef.current < 180) return;
+          lastRepeatTurnAtRef.current = now;
+        }
         handlePrev();
       } else if (
         (e.key === 't' || e.key === 'T') &&
@@ -1040,16 +1062,28 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     (hl: Highlight, coords: { x: number; y: number }) => {
       setPendingMeta(null);
       setEditingHighlight(hl);
+      const vis = resolveHighlightVisuals(hl, readingThemeTokens);
+      setHoveredHighlight({
+        highlightId: hl.id,
+        label: vis.label,
+        swatch: vis.swatch,
+        border: vis.border,
+        x: coords.x,
+        y: coords.y,
+      });
       setSelectionDraft({
         quote: hl.quote,
         x: coords.x,
         y: coords.y,
         existingHighlightId: hl.id,
         initialColor: hl.color,
+        initialCustomColor: hl.customColor,
+        initialStyleId: hl.styleId,
+        initialPurposeLabel: hl.purposeLabel,
         initialNote: hl.note,
       });
     },
-    []
+    [readingThemeTokens]
   );
 
   const handleReaderSurfaceClick = useCallback(() => {
@@ -1091,17 +1125,27 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     }
   }, [book, addBookmark, showBookmarkToast]);
 
-  const handleSaveHighlight = async (color: HighlightColorId, note: string) => {
+  const handleSaveHighlight = async (payload: SaveHighlightPayload) => {
     if (!book) return;
+
+    const styleFields = {
+      ...(payload.customColor ? { customColor: payload.customColor } : {}),
+      ...(payload.styleId ? { styleId: payload.styleId } : {}),
+      ...(payload.purposeLabel ? { purposeLabel: payload.purposeLabel } : {}),
+    };
 
     if (editingHighlight) {
       const targetEdit = editingHighlight;
       setEditingHighlight(null);
       setSelectionDraft(null);
+      setHoveredHighlight(null);
       await updateHighlight({
         ...targetEdit,
-        color,
-        note,
+        color: payload.color,
+        note: payload.note,
+        customColor: payload.customColor,
+        styleId: payload.styleId,
+        purposeLabel: payload.purposeLabel,
         updatedAt: Date.now(),
       });
       return;
@@ -1116,8 +1160,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         id: `hl-${crypto.randomUUID()}`,
         bookId: book.id,
         quote: selectionDraft.quote,
-        note,
-        color,
+        note: payload.note,
+        color: payload.color,
+        ...styleFields,
         createdAt: now,
         updatedAt: now,
         cfiRange: pendingMeta.cfiRange,
@@ -1129,8 +1174,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         id: `hl-${crypto.randomUUID()}`,
         bookId: book.id,
         quote: selectionDraft.quote,
-        note,
-        color,
+        note: payload.note,
+        color: payload.color,
+        ...styleFields,
         createdAt: now,
         updatedAt: now,
         chapterIndex: pendingMeta.chapterIndex,
@@ -1600,6 +1646,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                 onCacheLocations={handleEpubCacheLocations}
                 onSelectText={handleEpubSelectText}
                 onClickHighlight={handleReaderClickHighlight}
+                onHoverHighlight={setHoveredHighlight}
                 onTapToggleChrome={onReaderSurfaceTap}
                 onSurfaceClick={handleReaderSurfaceClick}
                 onBeforeKeyTurn={dismissSelectionDraft}
@@ -1626,6 +1673,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                 onLocationChange={handleLocationChange}
                 onSelectText={handleTxtSelectText}
                 onClickHighlight={handleReaderClickHighlight}
+                onHoverHighlight={setHoveredHighlight}
                 onTapToggleChrome={onReaderSurfaceTap}
                 onSelectionCleared={handleReaderSelectionCleared}
                 onScrollActivity={handleScrollActivity}
@@ -1861,12 +1909,16 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         </div>
       )}
 
+      {/* Non-blocking Purpose Label Tooltip (hover, focus, or touch tap) */}
+      <HighlightLabelTooltip info={hoveredHighlight} tokens={tokens} />
+
       {/* Floating Highlight & Margin Note Popover */}
       <HighlightPopover
         ref={highlightPopoverRef}
         draft={selectionDraft}
         tokens={tokens}
-        onSave={(color, note) => void handleSaveHighlight(color, note)}
+        highlightStyles={settings.highlightStyles}
+        onSave={(payload) => void handleSaveHighlight(payload)}
         onDelete={(id) => void handleDeleteHighlight(id)}
         onClose={dismissSelectionDraft}
       />

@@ -288,6 +288,11 @@ export const StatsPage: React.FC = () => {
                 );
               })}
             </svg>
+            {dailySeries.every((d) => d.minutes === 0) && (
+              <p className="mt-1 text-center text-xs text-[var(--site-muted)]">
+                Open any book to begin tracking daily reading minutes.
+              </p>
+            )}
           </div>
         </div>
 
@@ -443,9 +448,18 @@ export const StatsPage: React.FC = () => {
             Current Reading Progress
           </h2>
           {books.length === 0 ? (
-            <p className="text-sm text-[var(--site-muted)]">
-              Add a book to track chapter and page completion here.
-            </p>
+            <div className="space-y-3">
+              <p className="text-sm text-[var(--site-muted)]">
+                Add a book to track chapter and page completion here.
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate({ name: 'library' })}
+                className="inline-flex items-center justify-center rounded-xl border border-[var(--site-border-strong)] px-4 py-2 min-h-[44px] sm:min-h-0 text-xs font-medium hover:bg-[var(--site-hover)]"
+              >
+                Go to Library
+              </button>
+            </div>
           ) : (
             <div className="space-y-4 min-w-0">
               {books.slice(0, 6).map((book) => (

@@ -275,11 +275,13 @@ export function createSwipeTracker(): SwipeTracker {
   let startTime = 0;
   let hadSelectionOnStart = false;
   let blockedMultiTouch = false;
+  let axisLock: 'none' | 'x' | 'y' = 'none';
 
   const reset = () => {
     active = false;
     hadSelectionOnStart = false;
     blockedMultiTouch = false;
+    axisLock = 'none';
   };
 
   return {
@@ -311,13 +313,24 @@ export function createSwipeTracker(): SwipeTracker {
       if (pointerType !== 'touch' && pointerType !== 'pen') return;
       lastX = x;
       lastY = y;
+      if (axisLock === 'none') {
+        const absX = Math.abs(x - startX);
+        const absY = Math.abs(y - startY);
+        if (Math.max(absX, absY) >= 12) {
+          if (absY > absX) {
+            axisLock = 'y';
+          } else if (absX >= absY * SWIPE_HORIZONTAL_RATIO) {
+            axisLock = 'x';
+          }
+        }
+      }
     },
     markMultiTouch() {
       active = false;
       blockedMultiTouch = true;
     },
     consumeSwipe(x, y, selection, enabled, nowMs = Date.now()) {
-      if (!active || blockedMultiTouch) {
+      if (!active || blockedMultiTouch || axisLock === 'y') {
         reset();
         return null;
       }
@@ -407,6 +420,7 @@ export function createUnifiedSwipeController(params: {
   const tracker = createSwipeTracker();
   let streamKind: 'none' | 'pointer' | 'touch' = 'none';
   let lastTouchSeenAt = 0;
+  let lastActivityAt = 0;
   let lastSwipeAt = 0;
   let currentGestureId = 0;
   let lastConsumedGestureId = -1;
@@ -443,13 +457,18 @@ export function createUnifiedSwipeController(params: {
       // Track distinct pointerIds rather than rejecting isPrimary === false so
       // synthetic PointerEvent('pointerdown', { pointerType: 'touch' }) works
       // while genuine multi-finger pinch gestures are still rejected.
+      const now = Date.now();
+      // Recover cleanly if a browser ever dropped a previous pointercancel/touchend
+      if (streamKind === 'none' && now - lastActivityAt > 1200) {
+        downPointerIds.clear();
+      }
+      lastActivityAt = now;
       const pid = e.pointerId ?? 0;
       downPointerIds.add(pid);
       if (downPointerIds.size > 1) {
         tracker.markMultiTouch();
         return;
       }
-      const now = Date.now();
       // If TouchEvent stream already initialized this touch, keep it authoritative
       if (streamKind === 'touch' && now - lastTouchSeenAt < 80) return;
       currentGestureId += 1;
@@ -495,6 +514,7 @@ export function createUnifiedSwipeController(params: {
     },
     onTouchStart(e) {
       lastTouchSeenAt = Date.now();
+      lastActivityAt = lastTouchSeenAt;
       if (e.touches.length > 1) {
         tracker.markMultiTouch();
         streamKind = 'touch';
