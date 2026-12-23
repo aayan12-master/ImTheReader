@@ -177,7 +177,7 @@ test.describe('ImTheReader — F11, Immersive Mode, Toolbar Auto-Hide & Precisio
     const readProgressState = async () =>
       page.evaluate(async () => {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
-          const q = indexedDB.open('imthereader-library', 1);
+          const q = indexedDB.open('imthereader-library');
           q.onsuccess = () => resolve(q.result);
           q.onerror = () => reject(q.error);
         });

@@ -175,7 +175,7 @@ async function importAndOpenBook(
 async function countBookmarksInIndexedDb(page: Page, bookTitleSubstring: string) {
   return page.evaluate(async (needle) => {
     return await new Promise<number>((resolve, reject) => {
-      const req = indexedDB.open('imthereader-library', 1);
+      const req = indexedDB.open('imthereader-library');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;

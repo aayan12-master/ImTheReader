@@ -69,6 +69,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (
     url.pathname.startsWith('/@vite') ||
+    url.pathname.startsWith('/v1/') ||
     url.pathname.includes('node_modules/.vite') ||
     url.pathname.endsWith('/sw.js') ||
     url.pathname.endsWith('/precache-manifest.json')

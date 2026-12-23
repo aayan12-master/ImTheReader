@@ -215,7 +215,7 @@ test.describe('Step 4 — F11, Native/Immersive Fullscreen & Reader Panel Naviga
     const getBookProgress = async () =>
       page.evaluate(async () => {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
-          const req = indexedDB.open('imthereader-library', 1);
+          const req = indexedDB.open('imthereader-library');
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         });

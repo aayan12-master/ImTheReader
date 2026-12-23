@@ -368,7 +368,7 @@ test.describe('ImTheReader — Complete Mobile-First Responsive & Touch QA', () 
 
     const snap = await page.evaluate(async () => {
       return await new Promise<Array<{ id: string; format: string }>>((resolve) => {
-        const req = indexedDB.open('imthereader-library', 1);
+        const req = indexedDB.open('imthereader-library');
         req.onsuccess = () => {
           const tx = req.result.transaction('books', 'readonly');
           const bReq = tx.objectStore('books').getAll();

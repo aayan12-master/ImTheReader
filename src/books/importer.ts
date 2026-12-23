@@ -2,7 +2,7 @@ import type { BookFormat, BookRecord } from '../types';
 import {
   getAllBooks,
   getBookFileBuffer,
-  saveBookWithFile,
+  saveBookWithFileAndAttachPending,
   updateBookRecord,
 } from '../storage/db';
 import { generateEditorialCoverDataUrl } from './coverArt';
@@ -23,7 +23,7 @@ export interface ImportProgress {
 }
 
 export type ImportBookFileResult =
-  | { status: 'added'; book: BookRecord }
+  | { status: 'added'; book: BookRecord; attachedPending?: boolean }
   | { status: 'duplicate'; book: BookRecord };
 
 const MAX_FILE_BYTES = 150 * 1024 * 1024; // 150 MB
@@ -285,13 +285,23 @@ export async function importBookFile(
     stage: 'Saving locally to IndexedDB',
   });
 
-  await saveBookWithFile(record, buffer, mimeType);
+  const attachResult = await saveBookWithFileAndAttachPending(
+    record,
+    buffer,
+    mimeType
+  );
 
   onProgress?.({
     fileName: file.name,
     percent: 100,
-    stage: 'Ready to read',
+    stage: attachResult.attachedPending
+      ? 'Ready to read (synced state attached)'
+      : 'Ready to read',
   });
 
-  return { status: 'added', book: record };
+  return {
+    status: 'added',
+    book: attachResult.book,
+    attachedPending: attachResult.attachedPending,
+  };
 }

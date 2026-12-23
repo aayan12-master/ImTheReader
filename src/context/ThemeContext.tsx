@@ -4,6 +4,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import type {
@@ -24,6 +25,11 @@ import {
 } from '../storage/preferences';
 import { READING_THEMES } from '../themes/readingThemes';
 import { applyWebsiteDocumentAttributes } from '../themes/websiteTheme';
+import {
+  appendPrefJournalEntries,
+  diffSyncableSettings,
+} from '../sync/prefJournal';
+import { notifyLocalSyncMutation } from '../sync/syncBridge';
 
 interface ThemeContextValue {
   settings: AppSettings;
@@ -38,6 +44,7 @@ interface ThemeContextValue {
   setWebsiteAppearance: (appearance: WebsiteAppearance) => void;
   resetReaderDefaults: () => void;
   restorePreferences: (next: AppSettings) => void;
+  restoreRemotePreferences: (next: AppSettings) => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -46,6 +53,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
   const [settings, setSettings] = useState<AppSettings>(() => loadAppSettings());
+  const skipJournalRef = useRef(true);
+  const prevSettingsRef = useRef<AppSettings>(settings);
   const [resolvedSiteTheme, setResolvedSiteTheme] = useState<'cream' | 'dark'>(
     () =>
       applyWebsiteDocumentAttributes({
@@ -58,6 +67,16 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
 
   useEffect(() => {
     saveAppSettings(settings);
+    if (skipJournalRef.current) {
+      skipJournalRef.current = false;
+    } else {
+      const diffs = diffSyncableSettings(prevSettingsRef.current, settings);
+      if (diffs.length > 0) {
+        appendPrefJournalEntries(diffs);
+        notifyLocalSyncMutation();
+      }
+    }
+    prevSettingsRef.current = settings;
     const resolved = applyWebsiteDocumentAttributes({
       appearance: settings.websiteAppearance,
       reducedMotion: settings.accessibility.reducedMotion,
@@ -145,6 +164,15 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
     setSettings(next);
   }, []);
 
+  /**
+   * Remote sync apply path (`origin: 'remote'`): updates React state + localStorage
+   * without writing to the sync journal, strictly preventing sync loops.
+   */
+  const restoreRemotePreferences = useCallback((next: AppSettings) => {
+    skipJournalRef.current = true;
+    setSettings(next);
+  }, []);
+
   const readingThemeTokens = useMemo(
     () =>
       READING_THEMES[settings.reader.readingTheme] ??
@@ -166,6 +194,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       setWebsiteAppearance,
       resetReaderDefaults,
       restorePreferences,
+      restoreRemotePreferences,
     }),
     [
       settings,
@@ -180,6 +209,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       setWebsiteAppearance,
       resetReaderDefaults,
       restorePreferences,
+      restoreRemotePreferences,
     ]
   );
 

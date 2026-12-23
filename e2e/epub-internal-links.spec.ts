@@ -155,7 +155,7 @@ async function importAndOpenBook(page: Page, name: string, buffer: BinaryPayload
 async function readDbSnapshot(page: Page) {
   return page.evaluate(async () => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const q = indexedDB.open('imthereader-library', 1);
+      const q = indexedDB.open('imthereader-library');
       q.onsuccess = () => resolve(q.result);
       q.onerror = () => reject(q.error);
     });

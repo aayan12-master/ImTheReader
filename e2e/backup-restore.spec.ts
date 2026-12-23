@@ -244,7 +244,7 @@ async function readDbSnapshot(page: Page) {
       bookmarks: Array<{ id: string; bookId: string; title: string }>;
       highlights: Array<{ id: string; bookId: string; quote: string; note: string }>;
     }>((resolve, reject) => {
-      const req = indexedDB.open('imthereader-library', 1);
+      const req = indexedDB.open('imthereader-library');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
@@ -407,7 +407,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     // Wait for IndexedDB persistence of EPUB & TXT books + bookmarks + highlights
     await exportPage.waitForFunction(async () => {
       return await new Promise<boolean>((resolve) => {
-        const req = indexedDB.open('imthereader-library', 1);
+        const req = indexedDB.open('imthereader-library');
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction(['books', 'bookmarks', 'highlights'], 'readonly');
@@ -626,7 +626,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
       .click();
     await page.waitForFunction(async () => {
       return await new Promise<boolean>((resolve) => {
-        const req = indexedDB.open('imthereader-library', 1);
+        const req = indexedDB.open('imthereader-library');
         req.onsuccess = () => {
           const db = req.result;
           const tx = db.transaction(['books', 'bookmarks'], 'readonly');
@@ -689,7 +689,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
       .click();
     await page.waitForFunction(async () => {
       return await new Promise<boolean>((resolve) => {
-        const req = indexedDB.open('imthereader-library', 1);
+        const req = indexedDB.open('imthereader-library');
         req.onsuccess = () => {
           const tx = req.result.transaction('books', 'readonly');
           const bReq = tx.objectStore('books').getAll();

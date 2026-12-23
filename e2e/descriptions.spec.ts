@@ -243,7 +243,7 @@ async function importSingleFile(
 async function readBooksFromIndexedDb(page: Page): Promise<IndexedBookRecord[]> {
   return page.evaluate(async () => {
     return new Promise<IndexedBookRecord[]>((resolve, reject) => {
-      const req = indexedDB.open('imthereader-library', 1);
+      const req = indexedDB.open('imthereader-library');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
@@ -426,7 +426,7 @@ test.describe('Automatic Book Description Extraction', () => {
     await page.evaluate(
       async ({ bookId, desc }) => {
         await new Promise<void>((resolve, reject) => {
-          const req = indexedDB.open('imthereader-library', 1);
+          const req = indexedDB.open('imthereader-library');
           req.onerror = () => reject(req.error);
           req.onsuccess = () => {
             const db = req.result;

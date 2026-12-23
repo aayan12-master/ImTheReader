@@ -6,6 +6,20 @@ import type {
   Highlight,
   ReadingSession,
 } from '../types';
+import type {
+  PairedDeviceRecord,
+  SyncAppliedOpRecord,
+  SyncConflictRecord,
+  SyncEntityHlcIndex,
+  SyncEntityType,
+  SyncOperationPayload,
+  SyncOutboxItem,
+  SyncPendingBookRecord,
+  SyncStateRecord,
+  SyncTombstoneRecord,
+} from '../types/sync';
+import { createHlcGenerator } from '../sync/hlc';
+import { assertNoForbiddenSyncData, buildTombstoneKey } from '../sync/merge';
 import { findDuplicateBookmark } from '../books/bookmarks';
 import {
   isDuplicateHighlightRecord,
@@ -57,40 +71,123 @@ interface ImTheReaderDB extends DBSchema {
       'by-book': string;
     };
   };
+  syncState: {
+    key: 'local';
+    value: SyncStateRecord;
+  };
+  syncDevices: {
+    key: string;
+    value: PairedDeviceRecord;
+  };
+  syncOutbox: {
+    key: string;
+    value: SyncOutboxItem;
+    indexes: {
+      'by-status': string;
+      'by-seq': number;
+    };
+  };
+  syncAppliedOps: {
+    key: string;
+    value: SyncAppliedOpRecord;
+    indexes: {
+      'by-applied': number;
+    };
+  };
+  syncPendingBooks: {
+    key: string;
+    value: SyncPendingBookRecord;
+  };
+  syncTombstones: {
+    key: string;
+    value: SyncTombstoneRecord;
+    indexes: {
+      'by-deleted': number;
+    };
+  };
+  syncConflicts: {
+    key: string;
+    value: SyncConflictRecord;
+    indexes: {
+      'by-entity': string;
+    };
+  };
 }
 
-const DB_NAME = 'imthereader-library';
-const DB_VERSION = 1;
+export const DB_NAME = 'imthereader-library';
+export const DB_VERSION = 2;
+
+export function applyImTheReaderSchemaUpgrade(
+  db: IDBPDatabase<ImTheReaderDB>,
+  oldVersion: number
+): void {
+  if (oldVersion < 1) {
+    if (!db.objectStoreNames.contains('books')) {
+      const bookStore = db.createObjectStore('books', { keyPath: 'id' });
+      bookStore.createIndex('by-added', 'addedAt');
+      bookStore.createIndex('by-opened', 'lastOpenedAt');
+      bookStore.createIndex('by-status', 'status');
+    }
+    if (!db.objectStoreNames.contains('bookFiles')) {
+      db.createObjectStore('bookFiles', { keyPath: 'bookId' });
+    }
+    if (!db.objectStoreNames.contains('bookmarks')) {
+      const bmStore = db.createObjectStore('bookmarks', { keyPath: 'id' });
+      bmStore.createIndex('by-book', 'bookId');
+    }
+    if (!db.objectStoreNames.contains('highlights')) {
+      const hlStore = db.createObjectStore('highlights', { keyPath: 'id' });
+      hlStore.createIndex('by-book', 'bookId');
+      hlStore.createIndex('by-created', 'createdAt');
+    }
+    if (!db.objectStoreNames.contains('sessions')) {
+      const sesStore = db.createObjectStore('sessions', { keyPath: 'id' });
+      sesStore.createIndex('by-date', 'dateKey');
+      sesStore.createIndex('by-book', 'bookId');
+    }
+  }
+
+  // Additive v2 migration: strictly creates new sync stores without touching
+  // any existing book, file, bookmark, highlight, or session records.
+  if (oldVersion < 2) {
+    if (!db.objectStoreNames.contains('syncState')) {
+      db.createObjectStore('syncState', { keyPath: 'key' });
+    }
+    if (!db.objectStoreNames.contains('syncDevices')) {
+      db.createObjectStore('syncDevices', { keyPath: 'deviceId' });
+    }
+    if (!db.objectStoreNames.contains('syncOutbox')) {
+      const outbox = db.createObjectStore('syncOutbox', { keyPath: 'opId' });
+      outbox.createIndex('by-status', 'status');
+      outbox.createIndex('by-seq', 'deviceSeq');
+    }
+    if (!db.objectStoreNames.contains('syncAppliedOps')) {
+      const applied = db.createObjectStore('syncAppliedOps', { keyPath: 'opId' });
+      applied.createIndex('by-applied', 'appliedAt');
+    }
+    if (!db.objectStoreNames.contains('syncPendingBooks')) {
+      db.createObjectStore('syncPendingBooks', { keyPath: 'sha256' });
+    }
+    if (!db.objectStoreNames.contains('syncTombstones')) {
+      const tombstones = db.createObjectStore('syncTombstones', { keyPath: 'key' });
+      tombstones.createIndex('by-deleted', 'deletedAt');
+    }
+    if (!db.objectStoreNames.contains('syncConflicts')) {
+      const conflicts = db.createObjectStore('syncConflicts', {
+        keyPath: 'conflictId',
+      });
+      conflicts.createIndex('by-entity', 'entityKey');
+    }
+  }
+}
 
 let dbPromise: Promise<IDBPDatabase<ImTheReaderDB>> | null = null;
 
 export function getDB(): Promise<IDBPDatabase<ImTheReaderDB>> {
   if (!dbPromise) {
     dbPromise = openDB<ImTheReaderDB>(DB_NAME, DB_VERSION, {
-      upgrade(db) {
-        if (!db.objectStoreNames.contains('books')) {
-          const bookStore = db.createObjectStore('books', { keyPath: 'id' });
-          bookStore.createIndex('by-added', 'addedAt');
-          bookStore.createIndex('by-opened', 'lastOpenedAt');
-          bookStore.createIndex('by-status', 'status');
-        }
-        if (!db.objectStoreNames.contains('bookFiles')) {
-          db.createObjectStore('bookFiles', { keyPath: 'bookId' });
-        }
-        if (!db.objectStoreNames.contains('bookmarks')) {
-          const bmStore = db.createObjectStore('bookmarks', { keyPath: 'id' });
-          bmStore.createIndex('by-book', 'bookId');
-        }
-        if (!db.objectStoreNames.contains('highlights')) {
-          const hlStore = db.createObjectStore('highlights', { keyPath: 'id' });
-          hlStore.createIndex('by-book', 'bookId');
-          hlStore.createIndex('by-created', 'createdAt');
-        }
-        if (!db.objectStoreNames.contains('sessions')) {
-          const sesStore = db.createObjectStore('sessions', { keyPath: 'id' });
-          sesStore.createIndex('by-date', 'dateKey');
-          sesStore.createIndex('by-book', 'bookId');
-        }
+      upgrade(db, oldVersion) {
+        applyImTheReaderSchemaUpgrade(db, oldVersion);
       },
     });
   }
@@ -465,4 +562,855 @@ export async function clearAllLibraryData(): Promise<void> {
     tx.objectStore('sessions').clear(),
     tx.done,
   ]);
+}
+
+// --- Phase 2A Local Sync Store Primitives (strictly local, zero network) ---
+
+export async function getSyncState(): Promise<SyncStateRecord | undefined> {
+  const db = await getDB();
+  return db.get('syncState', 'local');
+}
+
+export async function saveSyncState(state: SyncStateRecord): Promise<void> {
+  const db = await getDB();
+  await db.put('syncState', state);
+}
+
+export async function getAllPairedDevices(): Promise<PairedDeviceRecord[]> {
+  const db = await getDB();
+  return db.getAll('syncDevices');
+}
+
+export async function putPairedDevice(device: PairedDeviceRecord): Promise<void> {
+  const db = await getDB();
+  await db.put('syncDevices', device);
+}
+
+export async function enqueueSyncOutboxItem(item: SyncOutboxItem): Promise<void> {
+  const db = await getDB();
+  await db.put('syncOutbox', item);
+}
+
+export async function getPendingSyncOutboxItems(): Promise<SyncOutboxItem[]> {
+  const db = await getDB();
+  const pending = await db.getAllFromIndex('syncOutbox', 'by-status', 'pending');
+  return pending.sort((a, b) => a.deviceSeq - b.deviceSeq);
+}
+
+export async function markSyncOutboxStatus(
+  opId: string,
+  status: SyncOutboxItem['status'],
+  lastError?: string
+): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction('syncOutbox', 'readwrite');
+  const existing = await tx.store.get(opId);
+  if (existing) {
+    await tx.store.put({
+      ...existing,
+      status,
+      ...(lastError !== undefined ? { lastError } : {}),
+    });
+  }
+  await tx.done;
+}
+
+export async function hasAppliedSyncOp(opId: string): Promise<boolean> {
+  const db = await getDB();
+  const entry = await db.get('syncAppliedOps', opId);
+  return Boolean(entry);
+}
+
+export async function recordAppliedSyncOp(
+  record: SyncAppliedOpRecord
+): Promise<void> {
+  const db = await getDB();
+  await db.put('syncAppliedOps', record);
+}
+
+export async function getSyncTombstone(
+  key: string
+): Promise<SyncTombstoneRecord | undefined> {
+  const db = await getDB();
+  return db.get('syncTombstones', key);
+}
+
+export async function putSyncTombstone(
+  tombstone: SyncTombstoneRecord
+): Promise<void> {
+  const db = await getDB();
+  await db.put('syncTombstones', tombstone);
+}
+
+export async function getSyncPendingBook(
+  sha256: string
+): Promise<SyncPendingBookRecord | undefined> {
+  const db = await getDB();
+  return db.get('syncPendingBooks', sha256.toLowerCase());
+}
+
+export async function getAllSyncPendingBooks(): Promise<SyncPendingBookRecord[]> {
+  const db = await getDB();
+  return db.getAll('syncPendingBooks');
+}
+
+export async function putSyncPendingBook(
+  record: SyncPendingBookRecord
+): Promise<void> {
+  const db = await getDB();
+  await db.put('syncPendingBooks', {
+    ...record,
+    sha256: record.sha256.toLowerCase(),
+  });
+}
+
+export async function deleteSyncPendingBook(sha256: string): Promise<void> {
+  const db = await getDB();
+  await db.delete('syncPendingBooks', sha256.toLowerCase());
+}
+
+export async function getAllSyncConflicts(): Promise<SyncConflictRecord[]> {
+  const db = await getDB();
+  return db.getAll('syncConflicts');
+}
+
+export async function putSyncConflict(
+  conflict: SyncConflictRecord
+): Promise<void> {
+  const db = await getDB();
+  await db.put('syncConflicts', conflict);
+}
+
+export async function clearSyncDataOnly(): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction(
+    [
+      'syncState',
+      'syncDevices',
+      'syncOutbox',
+      'syncAppliedOps',
+      'syncPendingBooks',
+      'syncTombstones',
+      'syncConflicts',
+    ],
+    'readwrite'
+  );
+  await Promise.all([
+    tx.objectStore('syncState').clear(),
+    tx.objectStore('syncDevices').clear(),
+    tx.objectStore('syncOutbox').clear(),
+    tx.objectStore('syncAppliedOps').clear(),
+    tx.objectStore('syncPendingBooks').clear(),
+    tx.objectStore('syncTombstones').clear(),
+    tx.objectStore('syncConflicts').clear(),
+    tx.done,
+  ]);
+}
+
+// --- Phase 2C Atomic Domain + Sync Outbox Transactions ---
+
+export function emptyEntityHlcs(): SyncEntityHlcIndex {
+  return {
+    bookMeta: {},
+    bookProgress: {},
+    bookNotes: {},
+    highlights: {},
+    styles: {},
+    prefs: {},
+  };
+}
+
+export function normalizeEntityHlcs(
+  raw?: Partial<SyncEntityHlcIndex>
+): SyncEntityHlcIndex {
+  return {
+    bookMeta: { ...(raw?.bookMeta ?? {}) },
+    bookProgress: { ...(raw?.bookProgress ?? {}) },
+    bookNotes: { ...(raw?.bookNotes ?? {}) },
+    highlights: { ...(raw?.highlights ?? {}) },
+    styles: { ...(raw?.styles ?? {}) },
+    prefs: { ...(raw?.prefs ?? {}) },
+  };
+}
+
+export interface LocalSyncOpDescriptor {
+  entityType: SyncEntityType;
+  entityId: string;
+  bookSha256?: string;
+  action: 'upsert' | 'delete';
+  data?: Record<string, unknown>;
+  coalesceProgress?: boolean;
+  includeBaseHlc?: 'book_notes' | 'highlight_note';
+  recordTombstone?: boolean;
+}
+
+type OutboxTxStores = ['syncState', 'syncOutbox', 'syncTombstones'];
+
+async function enqueueLocalOpsInTx(
+  stateStore: {
+    get: (key: 'local') => Promise<SyncStateRecord | undefined>;
+    put: (value: SyncStateRecord) => Promise<unknown>;
+  },
+  outboxStore: {
+    put: (value: SyncOutboxItem) => Promise<unknown>;
+    index: (name: 'by-status') => {
+      getAll: (query: string) => Promise<SyncOutboxItem[]>;
+    };
+    delete: (key: string) => Promise<unknown>;
+  },
+  tombstoneStore: {
+    put: (value: SyncTombstoneRecord) => Promise<unknown>;
+  },
+  ops: LocalSyncOpDescriptor[],
+  now = Date.now()
+): Promise<boolean> {
+  if (ops.length === 0) return false;
+  const state = await stateStore.get('local');
+  if (!state || !state.enabled || !state.groupId || !state.syncKey) {
+    return false;
+  }
+
+  const hlcGen = createHlcGenerator(state.deviceId, state.lastHlc);
+  let nextSeq = state.nextSeq;
+  const entityHlcs = normalizeEntityHlcs(state.entityHlcs);
+  let enqueuedAny = false;
+
+  for (const op of ops) {
+    if (op.data) {
+      assertNoForbiddenSyncData(op.data, `${op.entityType}:${op.entityId}`);
+    }
+
+    let baseHlc: string | undefined;
+    if (op.includeBaseHlc === 'book_notes' && op.bookSha256) {
+      baseHlc = entityHlcs.bookNotes[op.bookSha256];
+    } else if (op.includeBaseHlc === 'highlight_note') {
+      baseHlc = entityHlcs.highlights[op.entityId];
+    }
+
+    const hlc = hlcGen.tick(now);
+    const opId = `op-${crypto.randomUUID()}`;
+    const deviceSeq = nextSeq++;
+
+    if (op.coalesceProgress && op.entityType === 'book_progress' && op.bookSha256) {
+      const pending = await outboxStore.index('by-status').getAll('pending');
+      for (const old of pending) {
+        if (
+          old.entityType === 'book_progress' &&
+          old.bookSha256 === op.bookSha256
+        ) {
+          await outboxStore.delete(old.opId);
+        }
+      }
+    }
+
+    const payload: SyncOperationPayload = {
+      opId,
+      senderDeviceId: state.deviceId,
+      deviceSeq,
+      hlc,
+      ...(baseHlc ? { baseHlc } : {}),
+      entityType: op.entityType,
+      entityId: op.entityId,
+      ...(op.bookSha256 ? { bookSha256: op.bookSha256.toLowerCase() } : {}),
+      action: op.action,
+      ...(op.data !== undefined ? { data: op.data } : {}),
+    };
+
+    const item: SyncOutboxItem = {
+      opId,
+      deviceSeq,
+      entityType: op.entityType,
+      entityId: op.entityId,
+      ...(op.bookSha256 ? { bookSha256: op.bookSha256.toLowerCase() } : {}),
+      action: op.action,
+      hlc,
+      ...(baseHlc ? { baseHlc } : {}),
+      payload,
+      createdAt: now,
+      attempts: 0,
+      nextRetryAt: now,
+      status: 'pending',
+    };
+    await outboxStore.put(item);
+
+    if (op.action === 'upsert') {
+      if (op.entityType === 'book_meta' && op.bookSha256) {
+        entityHlcs.bookMeta[op.bookSha256.toLowerCase()] = hlc;
+      } else if (op.entityType === 'book_progress' && op.bookSha256) {
+        entityHlcs.bookProgress[op.bookSha256.toLowerCase()] = hlc;
+      } else if (op.entityType === 'book_notes' && op.bookSha256) {
+        entityHlcs.bookNotes[op.bookSha256.toLowerCase()] = hlc;
+      } else if (op.entityType === 'highlight') {
+        entityHlcs.highlights[op.entityId] = hlc;
+      } else if (op.entityType === 'highlight_style') {
+        entityHlcs.styles[op.entityId] = hlc;
+      } else if (op.entityType === 'preference') {
+        entityHlcs.prefs[op.entityId] = hlc;
+      }
+    }
+
+    if (op.action === 'delete' && op.recordTombstone !== false) {
+      const tombstone: SyncTombstoneRecord = {
+        key: buildTombstoneKey(op.entityType, op.entityId),
+        entityType: op.entityType,
+        entityId: op.entityId,
+        ...(op.bookSha256 ? { bookSha256: op.bookSha256.toLowerCase() } : {}),
+        deletedHlc: hlc,
+        deletedAt: now,
+        deletedByDeviceId: state.deviceId,
+      };
+      await tombstoneStore.put(tombstone);
+      if (op.entityType === 'highlight') {
+        delete entityHlcs.highlights[op.entityId];
+      } else if (op.entityType === 'highlight_style') {
+        entityHlcs.styles[op.entityId] = hlc;
+      }
+    }
+
+    enqueuedAny = true;
+  }
+
+  if (enqueuedAny) {
+    await stateStore.put({
+      ...state,
+      nextSeq,
+      lastHlc: hlcGen.current(),
+      entityHlcs,
+    });
+  }
+
+  return enqueuedAny;
+}
+
+export async function enqueueLocalSyncOps(
+  ops: LocalSyncOpDescriptor[],
+  now = Date.now()
+): Promise<boolean> {
+  if (ops.length === 0) return false;
+  const db = await getDB();
+  const tx = db.transaction(['syncState', 'syncOutbox', 'syncTombstones'] as OutboxTxStores, 'readwrite');
+  const enqueued = await enqueueLocalOpsInTx(
+    tx.objectStore('syncState'),
+    tx.objectStore('syncOutbox'),
+    tx.objectStore('syncTombstones'),
+    ops,
+    now
+  );
+  await tx.done;
+  return enqueued;
+}
+
+export async function updateBookRecordWithSync(
+  book: BookRecord,
+  syncOps: LocalSyncOpDescriptor[]
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['books', 'syncState', 'syncOutbox', 'syncTombstones'],
+    'readwrite'
+  );
+  await tx.objectStore('books').put(book);
+  const enqueued = await enqueueLocalOpsInTx(
+    tx.objectStore('syncState'),
+    tx.objectStore('syncOutbox'),
+    tx.objectStore('syncTombstones'),
+    syncOps
+  );
+  await tx.done;
+  return enqueued;
+}
+
+export async function saveBookmarkIfUniqueWithSync(
+  bookmark: Bookmark,
+  format: BookFormat | undefined,
+  buildOp: (saved: Bookmark) => LocalSyncOpDescriptor | null
+): Promise<{ status: 'added' | 'duplicate'; bookmark: Bookmark; enqueued: boolean }> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['bookmarks', 'syncState', 'syncOutbox', 'syncTombstones'],
+    'readwrite'
+  );
+  const store = tx.objectStore('bookmarks');
+  const existing = await store.index('by-book').getAll(bookmark.bookId);
+  const duplicate = findDuplicateBookmark(existing, bookmark, format);
+  if (duplicate) {
+    await tx.done;
+    return { status: 'duplicate', bookmark: duplicate, enqueued: false };
+  }
+  await store.put(bookmark);
+  const op = buildOp(bookmark);
+  const enqueued = op
+    ? await enqueueLocalOpsInTx(
+        tx.objectStore('syncState'),
+        tx.objectStore('syncOutbox'),
+        tx.objectStore('syncTombstones'),
+        [op]
+      )
+    : false;
+  await tx.done;
+  return { status: 'added', bookmark, enqueued };
+}
+
+export async function deleteBookmarkWithSync(
+  id: string,
+  op: LocalSyncOpDescriptor | null
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['bookmarks', 'syncState', 'syncOutbox', 'syncTombstones'],
+    'readwrite'
+  );
+  await tx.objectStore('bookmarks').delete(id);
+  const enqueued = op
+    ? await enqueueLocalOpsInTx(
+        tx.objectStore('syncState'),
+        tx.objectStore('syncOutbox'),
+        tx.objectStore('syncTombstones'),
+        [op]
+      )
+    : false;
+  await tx.done;
+  return enqueued;
+}
+
+export async function saveHighlightWithSync(
+  highlight: Highlight,
+  op: LocalSyncOpDescriptor | null
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['highlights', 'syncState', 'syncOutbox', 'syncTombstones'],
+    'readwrite'
+  );
+  await tx.objectStore('highlights').put(highlight);
+  const enqueued = op
+    ? await enqueueLocalOpsInTx(
+        tx.objectStore('syncState'),
+        tx.objectStore('syncOutbox'),
+        tx.objectStore('syncTombstones'),
+        [op]
+      )
+    : false;
+  await tx.done;
+  return enqueued;
+}
+
+export async function deleteHighlightWithSync(
+  id: string,
+  op: LocalSyncOpDescriptor | null
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['highlights', 'syncState', 'syncOutbox', 'syncTombstones'],
+    'readwrite'
+  );
+  await tx.objectStore('highlights').delete(id);
+  const enqueued = op
+    ? await enqueueLocalOpsInTx(
+        tx.objectStore('syncState'),
+        tx.objectStore('syncOutbox'),
+        tx.objectStore('syncTombstones'),
+        [op]
+      )
+    : false;
+  await tx.done;
+  return enqueued;
+}
+
+export async function saveSessionAndBookWithSync(
+  session: ReadingSession,
+  book: BookRecord | null,
+  ops: LocalSyncOpDescriptor[]
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['sessions', 'books', 'syncState', 'syncOutbox', 'syncTombstones'],
+    'readwrite'
+  );
+  await tx.objectStore('sessions').put(session);
+  if (book) {
+    await tx.objectStore('books').put(book);
+  }
+  const enqueued = await enqueueLocalOpsInTx(
+    tx.objectStore('syncState'),
+    tx.objectStore('syncOutbox'),
+    tx.objectStore('syncTombstones'),
+    ops
+  );
+  await tx.done;
+  return enqueued;
+}
+
+export async function deleteBookAndAnnotationsWithSync(
+  bookId: string,
+  op: LocalSyncOpDescriptor | null
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    [
+      'books',
+      'bookFiles',
+      'bookmarks',
+      'highlights',
+      'sessions',
+      'syncState',
+      'syncOutbox',
+      'syncTombstones',
+    ],
+    'readwrite'
+  );
+  await tx.objectStore('books').delete(bookId);
+  await tx.objectStore('bookFiles').delete(bookId);
+
+  const bmKeys = await tx
+    .objectStore('bookmarks')
+    .index('by-book')
+    .getAllKeys(bookId);
+  for (const key of bmKeys) {
+    await tx.objectStore('bookmarks').delete(key);
+  }
+
+  const hlKeys = await tx
+    .objectStore('highlights')
+    .index('by-book')
+    .getAllKeys(bookId);
+  for (const key of hlKeys) {
+    await tx.objectStore('highlights').delete(key);
+  }
+
+  const sesKeys = await tx
+    .objectStore('sessions')
+    .index('by-book')
+    .getAllKeys(bookId);
+  for (const key of sesKeys) {
+    await tx.objectStore('sessions').delete(key);
+  }
+
+  const enqueued = op
+    ? await enqueueLocalOpsInTx(
+        tx.objectStore('syncState'),
+        tx.objectStore('syncOutbox'),
+        tx.objectStore('syncTombstones'),
+        [op]
+      )
+    : false;
+
+  await tx.done;
+  return enqueued;
+}
+
+/**
+ * Atomically saves a newly imported local ebook file and attaches any waiting
+ * `syncPendingBooks` metadata/annotations matched strictly by `contentSha256` + `format`.
+ */
+export async function saveBookWithFileAndAttachPending(
+  book: BookRecord,
+  buffer: ArrayBuffer,
+  mimeType: string
+): Promise<{
+  book: BookRecord;
+  attachedPending: boolean;
+  attachedBookmarks: number;
+  attachedHighlights: number;
+  attachedSessions: number;
+}> {
+  const db = await getDB();
+  const tx = db.transaction(
+    [
+      'books',
+      'bookFiles',
+      'bookmarks',
+      'highlights',
+      'sessions',
+      'syncPendingBooks',
+      'syncTombstones',
+      'syncState',
+    ],
+    'readwrite'
+  );
+
+  const sha = book.contentSha256?.toLowerCase();
+  const pendingStore = tx.objectStore('syncPendingBooks');
+  const pending = sha ? await pendingStore.get(sha) : undefined;
+
+  let finalBook = book;
+  let attachedPending = false;
+  let attachedBookmarks = 0;
+  let attachedHighlights = 0;
+  let attachedSessions = 0;
+
+  if (pending && pending.format === book.format) {
+    const tombstoneStore = tx.objectStore('syncTombstones');
+    const bmStore = tx.objectStore('bookmarks');
+    const hlStore = tx.objectStore('highlights');
+    const sesStore = tx.objectStore('sessions');
+
+    const attachedSessionSeconds = pending.sessions.reduce(
+      (sum, s) => sum + (Number.isFinite(s.seconds) ? s.seconds : 0),
+      0
+    );
+
+    finalBook = {
+      ...book,
+      title: pending.title || book.title,
+      subtitle: pending.subtitle ?? book.subtitle,
+      author: pending.author || book.author,
+      description: book.description || pending.description || '',
+      categories:
+        pending.categories && pending.categories.length > 0
+          ? pending.categories
+          : book.categories,
+      language: pending.language ?? book.language,
+      publisher: pending.publisher ?? book.publisher,
+      pageCount: pending.pageCount ?? book.pageCount,
+      chapterCount: pending.chapterCount ?? book.chapterCount,
+      estimatedMinutes: pending.estimatedMinutes ?? book.estimatedMinutes,
+      status: pending.status,
+      isFavorite: pending.isFavorite,
+      personalNotes: pending.personalNotes ?? '',
+      lastOpenedAt: pending.lastOpenedAt,
+      completedAt: pending.completedAt,
+      progress: pending.progress ?? book.progress,
+      readingSeconds: Math.max(pending.readingSeconds ?? 0, attachedSessionSeconds),
+      // Strictly keep local file identity, cover artwork, and caches
+      id: book.id,
+      contentSha256: book.contentSha256,
+      fileSize: book.fileSize,
+      coverDataUrl: book.coverDataUrl,
+    };
+
+    for (const bm of pending.bookmarks) {
+      const tomb = await tombstoneStore.get(buildTombstoneKey('bookmark', bm.id));
+      if (tomb) continue;
+      await bmStore.put({ ...bm, bookId: finalBook.id });
+      attachedBookmarks += 1;
+    }
+
+    for (const hl of pending.highlights) {
+      const tomb = await tombstoneStore.get(buildTombstoneKey('highlight', hl.id));
+      if (tomb) continue;
+      await hlStore.put({ ...hl, bookId: finalBook.id });
+      attachedHighlights += 1;
+    }
+
+    for (const ses of pending.sessions) {
+      const tomb = await tombstoneStore.get(buildTombstoneKey('session', ses.id));
+      if (tomb) continue;
+      await sesStore.put({ ...ses, bookId: finalBook.id });
+      attachedSessions += 1;
+    }
+
+    const stateStore = tx.objectStore('syncState');
+    const state = await stateStore.get('local');
+    if (state && sha) {
+      const entityHlcs = normalizeEntityHlcs(state.entityHlcs);
+      if (pending.metaHlc) entityHlcs.bookMeta[sha] = pending.metaHlc;
+      if (pending.progressHlc) entityHlcs.bookProgress[sha] = pending.progressHlc;
+      if (pending.notesHlc) entityHlcs.bookNotes[sha] = pending.notesHlc;
+      await stateStore.put({ ...state, entityHlcs });
+    }
+
+    if (sha) {
+      await pendingStore.delete(sha);
+    }
+    attachedPending = true;
+  }
+
+  await tx.objectStore('books').put(finalBook);
+  await tx.objectStore('bookFiles').put({
+    bookId: finalBook.id,
+    buffer,
+    mimeType,
+  });
+  await tx.done;
+
+  return {
+    book: finalBook,
+    attachedPending,
+    attachedBookmarks,
+    attachedHighlights,
+    attachedSessions,
+  };
+}
+
+export interface RemoteSyncBatchSnapshot {
+  state: SyncStateRecord;
+  books: BookRecord[];
+  bookmarks: Bookmark[];
+  highlights: Highlight[];
+  sessions: ReadingSession[];
+  devices: PairedDeviceRecord[];
+  pendingBooks: SyncPendingBookRecord[];
+  tombstones: SyncTombstoneRecord[];
+  conflicts: SyncConflictRecord[];
+  appliedOpIds: Set<string>;
+}
+
+/**
+ * Runs a remote pull-apply batch inside ONE atomic IndexedDB readwrite transaction.
+ * Guarantees that remote state + appliedOpIds commit together BEFORE the relay ACK is sent.
+ */
+export async function runAtomicRemoteSyncTransaction<T>(
+  opIdsToCheck: string[],
+  mutator: (
+    snapshot: RemoteSyncBatchSnapshot,
+    writes: {
+      putState: (state: SyncStateRecord) => Promise<void>;
+      putBook: (book: BookRecord) => Promise<void>;
+      putBookmark: (bm: Bookmark) => Promise<void>;
+      deleteBookmark: (id: string) => Promise<void>;
+      putHighlight: (hl: Highlight) => Promise<void>;
+      deleteHighlight: (id: string) => Promise<void>;
+      putSession: (ses: ReadingSession) => Promise<void>;
+      deleteSession: (id: string) => Promise<void>;
+      putDevice: (dev: PairedDeviceRecord) => Promise<void>;
+      putPendingBook: (pb: SyncPendingBookRecord) => Promise<void>;
+      deletePendingBook: (sha256: string) => Promise<void>;
+      putTombstone: (tb: SyncTombstoneRecord) => Promise<void>;
+      putConflict: (c: SyncConflictRecord) => Promise<void>;
+      putAppliedOp: (op: SyncAppliedOpRecord) => Promise<void>;
+    }
+  ) => Promise<T>
+): Promise<T> {
+  const db = await getDB();
+  const tx = db.transaction(
+    [
+      'books',
+      'bookmarks',
+      'highlights',
+      'sessions',
+      'syncState',
+      'syncDevices',
+      'syncAppliedOps',
+      'syncPendingBooks',
+      'syncTombstones',
+      'syncConflicts',
+    ],
+    'readwrite'
+  );
+
+  const state = await tx.objectStore('syncState').get('local');
+  if (!state) {
+    throw new Error('Sync state is not initialized.');
+  }
+
+  const [books, bookmarks, highlights, sessions, devices, pendingBooks, tombstones, conflicts] =
+    await Promise.all([
+      tx.objectStore('books').getAll(),
+      tx.objectStore('bookmarks').getAll(),
+      tx.objectStore('highlights').getAll(),
+      tx.objectStore('sessions').getAll(),
+      tx.objectStore('syncDevices').getAll(),
+      tx.objectStore('syncPendingBooks').getAll(),
+      tx.objectStore('syncTombstones').getAll(),
+      tx.objectStore('syncConflicts').getAll(),
+    ]);
+
+  const appliedOpIds = new Set<string>();
+  const appliedStore = tx.objectStore('syncAppliedOps');
+  for (const opId of opIdsToCheck) {
+    const existing = await appliedStore.get(opId);
+    if (existing) appliedOpIds.add(opId);
+  }
+
+  const result = await mutator(
+    {
+      state,
+      books,
+      bookmarks,
+      highlights,
+      sessions,
+      devices,
+      pendingBooks,
+      tombstones,
+      conflicts,
+      appliedOpIds,
+    },
+    {
+      putState: async (s) => {
+        await tx.objectStore('syncState').put(s);
+      },
+      putBook: async (b) => {
+        await tx.objectStore('books').put(b);
+      },
+      putBookmark: async (bm) => {
+        await tx.objectStore('bookmarks').put(bm);
+      },
+      deleteBookmark: async (id) => {
+        await tx.objectStore('bookmarks').delete(id);
+      },
+      putHighlight: async (hl) => {
+        await tx.objectStore('highlights').put(hl);
+      },
+      deleteHighlight: async (id) => {
+        await tx.objectStore('highlights').delete(id);
+      },
+      putSession: async (ses) => {
+        await tx.objectStore('sessions').put(ses);
+      },
+      deleteSession: async (id) => {
+        await tx.objectStore('sessions').delete(id);
+      },
+      putDevice: async (dev) => {
+        await tx.objectStore('syncDevices').put(dev);
+      },
+      putPendingBook: async (pb) => {
+        await tx.objectStore('syncPendingBooks').put({
+          ...pb,
+          sha256: pb.sha256.toLowerCase(),
+        });
+      },
+      deletePendingBook: async (sha256) => {
+        await tx.objectStore('syncPendingBooks').delete(sha256.toLowerCase());
+      },
+      putTombstone: async (tb) => {
+        await tx.objectStore('syncTombstones').put(tb);
+      },
+      putConflict: async (c) => {
+        await tx.objectStore('syncConflicts').put(c);
+      },
+      putAppliedOp: async (op) => {
+        await tx.objectStore('syncAppliedOps').put(op);
+      },
+    }
+  );
+
+  await tx.done;
+  return result;
+}
+
+export async function getAllSyncOutboxItems(): Promise<SyncOutboxItem[]> {
+  const db = await getDB();
+  return db.getAll('syncOutbox');
+}
+
+export async function deleteSyncOutboxItem(opId: string): Promise<void> {
+  const db = await getDB();
+  await db.delete('syncOutbox', opId);
+}
+
+export async function resetStuckInFlightOutboxItems(): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction('syncOutbox', 'readwrite');
+  const inFlight = await tx.store.index('by-status').getAll('in_flight');
+  for (const item of inFlight) {
+    await tx.store.put({ ...item, status: 'pending' });
+  }
+  await tx.done;
+}
+
+export async function getSyncSnapshotForInitialEnqueue(): Promise<{
+  books: BookRecord[];
+  bookmarks: Bookmark[];
+  highlights: Highlight[];
+  sessions: ReadingSession[];
+}> {
+  const db = await getDB();
+  const [books, bookmarks, highlights, sessions] = await Promise.all([
+    db.getAll('books'),
+    db.getAll('bookmarks'),
+    db.getAll('highlights'),
+    db.getAll('sessions'),
+  ]);
+  return { books, bookmarks, highlights, sessions };
 }

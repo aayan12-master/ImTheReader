@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useState } from 'react';
 import { RouterProvider, useRouter } from './context/RouterContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { LibraryProvider } from './context/LibraryContext';
+import { SyncProvider } from './context/SyncContext';
 import { AppShell } from './components/layout/AppShell';
 import { HomePage } from './pages/HomePage';
 
@@ -112,9 +113,11 @@ export const App: React.FC = () => {
   return (
     <ThemeProvider>
       <LibraryProvider>
-        <RouterProvider>
-          <AppRouterView />
-        </RouterProvider>
+        <SyncProvider>
+          <RouterProvider>
+            <AppRouterView />
+          </RouterProvider>
+        </SyncProvider>
       </LibraryProvider>
     </ThemeProvider>
   );

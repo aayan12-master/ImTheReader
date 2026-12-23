@@ -20,20 +20,37 @@ import {
   applyBackupRestoreToDb,
   backfillBookChecksums,
   clearAllLibraryData,
-  deleteBookAndAnnotations,
-  deleteBookmark,
-  deleteHighlight,
+  deleteBookAndAnnotationsWithSync,
+  deleteBookmarkWithSync,
+  deleteHighlightWithSync,
+  enqueueLocalSyncOps,
   getAllBooks,
   getAllBookmarks,
   getAllHighlights,
   getAllSessions,
   getBookFileBuffer,
-  saveBookmarkIfUnique,
-  saveHighlight,
-  saveSession,
-  updateBookRecord,
+  saveBookmarkIfUniqueWithSync,
+  saveHighlightWithSync,
+  saveSessionAndBookWithSync,
+  updateBookRecordWithSync,
+  type LocalSyncOpDescriptor,
   type PreparedRestoreBook,
 } from '../storage/db';
+import {
+  createBookDeleteSyncOp,
+  createBookMetaSyncOp,
+  createBookNotesSyncOp,
+  createBookProgressSyncOp,
+  createBookmarkDeleteSyncOp,
+  createBookmarkUpsertSyncOp,
+  createHighlightDeleteSyncOp,
+  createHighlightUpsertSyncOp,
+  createSessionSyncOp,
+} from '../sync/syncEngine';
+import {
+  getActiveSyncEngine,
+  notifyLocalSyncMutation,
+} from '../sync/syncBridge';
 import { importBookFile, type ImportProgress } from '../books/importer';
 import { findDuplicateBookmark } from '../books/bookmarks';
 import {
@@ -58,6 +75,7 @@ import {
 interface ImportResultSummary {
   added: BookRecord[];
   duplicates: BookRecord[];
+  attachedBooks: BookRecord[];
   errors: string[];
 }
 
@@ -124,6 +142,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const booksRef = useRef<BookRecord[]>([]);
   const bookmarksRef = useRef<Bookmark[]>([]);
+  const highlightsRef = useRef<Highlight[]>([]);
   const sessionsRef = useRef<ReadingSession[]>([]);
   const bookmarkQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const bookWriteQueueRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -138,6 +157,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
     ]);
     booksRef.current = b;
     bookmarksRef.current = bm;
+    highlightsRef.current = hl;
     sessionsRef.current = ses;
     setBooks(b);
     setBookmarks(bm);
@@ -171,9 +191,11 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
       const fileArray = Array.from(files);
       const added: BookRecord[] = [];
       const duplicates: BookRecord[] = [];
+      const attachedBooks: BookRecord[] = [];
       const errors: string[] = [];
       const knownBooks = [...booksRef.current];
 
+      let attachedAnyPending = false;
       for (const file of fileArray) {
         try {
           const result = await importBookFile(file, onProgress, { knownBooks });
@@ -184,6 +206,10 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
           } else {
             added.push(result.book);
             knownBooks.unshift(result.book);
+            if (result.attachedPending) {
+              attachedAnyPending = true;
+              attachedBooks.push(result.book);
+            }
           }
         } catch (err) {
           errors.push(
@@ -193,18 +219,35 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (added.length > 0) {
-        const nextBooks = [...added, ...booksRef.current];
-        booksRef.current = nextBooks;
-        setBooks(nextBooks);
+        if (attachedAnyPending) {
+          await loadAllFromDb();
+        } else {
+          const nextBooks = [...added, ...booksRef.current];
+          booksRef.current = nextBooks;
+          setBooks(nextBooks);
+          const syncOps = added
+            .map((book) => createBookMetaSyncOp(book))
+            .filter((op): op is LocalSyncOpDescriptor => op !== null);
+          if (syncOps.length > 0) {
+            const enqueued = await enqueueLocalSyncOps(syncOps).catch(
+              () => false
+            );
+            if (enqueued) notifyLocalSyncMutation();
+          }
+        }
       }
 
-      return { added, duplicates, errors };
+      return { added, duplicates, attachedBooks, errors };
     },
-    []
+    [loadAllFromDb]
   );
 
   const mutateBook = useCallback(
-    async (bookId: string, updater: (book: BookRecord) => BookRecord) => {
+    async (
+      bookId: string,
+      updater: (book: BookRecord) => BookRecord,
+      buildSyncOps?: (updated: BookRecord) => LocalSyncOpDescriptor[]
+    ) => {
       let updated: BookRecord | undefined;
       const next = booksRef.current.map((book) => {
         if (book.id !== bookId) return book;
@@ -215,29 +258,45 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
       const recordToPersist = updated;
       booksRef.current = next;
       setBooks(next);
-      await enqueueSerialized(bookWriteQueueRef, () =>
-        updateBookRecord(recordToPersist)
+      const syncOps = buildSyncOps ? buildSyncOps(recordToPersist) : [];
+      const enqueued = await enqueueSerialized(bookWriteQueueRef, () =>
+        updateBookRecordWithSync(recordToPersist, syncOps)
       );
+      if (enqueued) notifyLocalSyncMutation();
     },
     []
   );
 
   const markBookOpened = useCallback(
     async (bookId: string) => {
-      await mutateBook(bookId, (book) => ({
-        ...book,
-        lastOpenedAt: Date.now(),
-        status:
-          book.status === 'want_to_read' ? 'currently_reading' : book.status,
-      }));
+      await mutateBook(
+        bookId,
+        (book) => ({
+          ...book,
+          lastOpenedAt: Date.now(),
+          status:
+            book.status === 'want_to_read' ? 'currently_reading' : book.status,
+        }),
+        (updated) => {
+          const op = createBookMetaSyncOp(updated);
+          return op ? [op] : [];
+        }
+      );
     },
     [mutateBook]
   );
 
   const updateProgress = useCallback(
     async (bookId: string, location: BookLocation) => {
-      await mutateBook(bookId, (book) =>
-        applyBookProgressUpdate(book, location)
+      await mutateBook(
+        bookId,
+        (book) => applyBookProgressUpdate(book, location),
+        (updated) => {
+          const ops: LocalSyncOpDescriptor[] = [];
+          const progOp = createBookProgressSyncOp(updated, updated.progress);
+          if (progOp) ops.push(progOp);
+          return ops;
+        }
       );
     },
     [mutateBook]
@@ -255,47 +314,73 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const setBookStatus = useCallback(
     async (bookId: string, status: ReadingStatus) => {
-      await mutateBook(bookId, (book) => ({
-        ...book,
-        status,
-        completedAt: status === 'completed' ? Date.now() : undefined,
-      }));
+      await mutateBook(
+        bookId,
+        (book) => ({
+          ...book,
+          status,
+          completedAt: status === 'completed' ? Date.now() : undefined,
+        }),
+        (updated) => {
+          const op = createBookMetaSyncOp(updated);
+          return op ? [op] : [];
+        }
+      );
     },
     [mutateBook]
   );
 
   const toggleFavorite = useCallback(
     async (bookId: string) => {
-      await mutateBook(bookId, (book) => ({
-        ...book,
-        isFavorite: !book.isFavorite,
-      }));
+      await mutateBook(
+        bookId,
+        (book) => ({
+          ...book,
+          isFavorite: !book.isFavorite,
+        }),
+        (updated) => {
+          const op = createBookMetaSyncOp(updated);
+          return op ? [op] : [];
+        }
+      );
     },
     [mutateBook]
   );
 
   const updateBookNotes = useCallback(
     async (bookId: string, personalNotes: string) => {
-      await mutateBook(bookId, (book) => ({
-        ...book,
-        personalNotes,
-      }));
+      await mutateBook(
+        bookId,
+        (book) => ({
+          ...book,
+          personalNotes,
+        }),
+        (updated) => {
+          const op = createBookNotesSyncOp(updated, personalNotes);
+          return op ? [op] : [];
+        }
+      );
     },
     [mutateBook]
   );
 
   const removeBook = useCallback(async (bookId: string) => {
-    await deleteBookAndAnnotations(bookId);
+    const book = booksRef.current.find((b) => b.id === bookId);
+    const deleteOp = book ? createBookDeleteSyncOp(book) : null;
+    const enqueued = await deleteBookAndAnnotationsWithSync(bookId, deleteOp);
     const nextBooks = booksRef.current.filter((b) => b.id !== bookId);
     const nextBookmarks = bookmarksRef.current.filter((bm) => bm.bookId !== bookId);
+    const nextHighlights = highlightsRef.current.filter((hl) => hl.bookId !== bookId);
     const nextSessions = sessionsRef.current.filter((s) => s.bookId !== bookId);
     booksRef.current = nextBooks;
     bookmarksRef.current = nextBookmarks;
+    highlightsRef.current = nextHighlights;
     sessionsRef.current = nextSessions;
     setBooks(nextBooks);
     setBookmarks(nextBookmarks);
-    setHighlights((prev) => prev.filter((hl) => hl.bookId !== bookId));
+    setHighlights(nextHighlights);
     setSessions(nextSessions);
+    if (enqueued) notifyLocalSyncMutation();
   }, []);
 
   const addBookmark = useCallback(
@@ -303,9 +388,8 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
       const task = bookmarkQueueRef.current
         .catch(() => undefined)
         .then(async (): Promise<AddBookmarkResult> => {
-          const bookFormat = booksRef.current.find(
-            (b) => b.id === bookmark.bookId
-          )?.format;
+          const book = booksRef.current.find((b) => b.id === bookmark.bookId);
+          const bookFormat = book?.format;
 
           const existingMatch = findDuplicateBookmark(
             bookmarksRef.current,
@@ -316,15 +400,20 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
             return { status: 'duplicate', bookmark: existingMatch };
           }
 
-          const dbResult = await saveBookmarkIfUnique(bookmark, bookFormat);
+          const dbResult = await saveBookmarkIfUniqueWithSync(
+            bookmark,
+            bookFormat,
+            (saved) => createBookmarkUpsertSyncOp(saved, book)
+          );
           if (dbResult.status === 'duplicate') {
-            return dbResult;
+            return { status: 'duplicate', bookmark: dbResult.bookmark };
           }
 
           const nextBookmarks = [dbResult.bookmark, ...bookmarksRef.current];
           bookmarksRef.current = nextBookmarks;
           setBookmarks(nextBookmarks);
-          return dbResult;
+          if (dbResult.enqueued) notifyLocalSyncMutation();
+          return { status: 'added', bookmark: dbResult.bookmark };
         });
 
       bookmarkQueueRef.current = task;
@@ -334,27 +423,55 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const removeBookmark = useCallback(async (id: string) => {
-    await deleteBookmark(id);
-    const nextBookmarks = bookmarksRef.current.filter((bm) => bm.id !== id);
+    const bm = bookmarksRef.current.find((item) => item.id === id);
+    const book = bm ? booksRef.current.find((b) => b.id === bm.bookId) : undefined;
+    const enqueued = await deleteBookmarkWithSync(
+      id,
+      createBookmarkDeleteSyncOp(id, book)
+    );
+    const nextBookmarks = bookmarksRef.current.filter((item) => item.id !== id);
     bookmarksRef.current = nextBookmarks;
     setBookmarks(nextBookmarks);
+    if (enqueued) notifyLocalSyncMutation();
   }, []);
 
   const addHighlight = useCallback(async (highlight: Highlight) => {
-    await saveHighlight(highlight);
-    setHighlights((prev) => [highlight, ...prev]);
+    const book = booksRef.current.find((b) => b.id === highlight.bookId);
+    const enqueued = await saveHighlightWithSync(
+      highlight,
+      createHighlightUpsertSyncOp(highlight, book)
+    );
+    const nextHighlights = [highlight, ...highlightsRef.current];
+    highlightsRef.current = nextHighlights;
+    setHighlights(nextHighlights);
+    if (enqueued) notifyLocalSyncMutation();
   }, []);
 
   const updateHighlight = useCallback(async (highlight: Highlight) => {
-    await saveHighlight(highlight);
-    setHighlights((prev) =>
-      prev.map((hl) => (hl.id === highlight.id ? highlight : hl))
+    const book = booksRef.current.find((b) => b.id === highlight.bookId);
+    const enqueued = await saveHighlightWithSync(
+      highlight,
+      createHighlightUpsertSyncOp(highlight, book)
     );
+    const nextHighlights = highlightsRef.current.map((hl) =>
+      hl.id === highlight.id ? highlight : hl
+    );
+    highlightsRef.current = nextHighlights;
+    setHighlights(nextHighlights);
+    if (enqueued) notifyLocalSyncMutation();
   }, []);
 
   const removeHighlight = useCallback(async (id: string) => {
-    await deleteHighlight(id);
-    setHighlights((prev) => prev.filter((hl) => hl.id !== id));
+    const hl = highlightsRef.current.find((item) => item.id === id);
+    const book = hl ? booksRef.current.find((b) => b.id === hl.bookId) : undefined;
+    const enqueued = await deleteHighlightWithSync(
+      id,
+      createHighlightDeleteSyncOp(id, book)
+    );
+    const nextHighlights = highlightsRef.current.filter((item) => item.id !== id);
+    highlightsRef.current = nextHighlights;
+    setHighlights(nextHighlights);
+    if (enqueued) notifyLocalSyncMutation();
   }, []);
 
   const recordReadingTime = useCallback(
@@ -376,17 +493,36 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
 
-      await Promise.all([
-        enqueueSerialized(sessionWriteQueueRef, () =>
-          saveSession(targetSession)
-        ),
-        mutateBook(bookId, (book) => ({
+      let updatedBook: BookRecord | null = null;
+      const nextBooks = booksRef.current.map((book) => {
+        if (book.id !== bookId) return book;
+        updatedBook = {
           ...book,
           readingSeconds: (book.readingSeconds ?? 0) + roundedDelta,
-        })),
-      ]);
+        };
+        return updatedBook;
+      });
+      if (updatedBook) {
+        booksRef.current = nextBooks;
+        setBooks(nextBooks);
+      }
+
+      const deviceId = await getActiveSyncEngine()?.getDeviceIdIfReady();
+      const sesOp = createSessionSyncOp(
+        targetSession,
+        updatedBook ?? booksRef.current.find((b) => b.id === bookId),
+        deviceId
+      );
+      const enqueued = await enqueueSerialized(sessionWriteQueueRef, () =>
+        saveSessionAndBookWithSync(
+          targetSession,
+          updatedBook,
+          sesOp ? [sesOp] : []
+        )
+      );
+      if (enqueued) notifyLocalSyncMutation();
     },
-    [mutateBook]
+    []
   );
 
   const logManualSession = useCallback(
@@ -406,15 +542,32 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
 
-      await Promise.all([
-        enqueueSerialized(sessionWriteQueueRef, () => saveSession(session)),
-        mutateBook(bookId, (book) => ({
+      let updatedBook: BookRecord | null = null;
+      const nextBooks = booksRef.current.map((book) => {
+        if (book.id !== bookId) return book;
+        updatedBook = {
           ...book,
           readingSeconds: (book.readingSeconds ?? 0) + seconds,
-        })),
-      ]);
+        };
+        return updatedBook;
+      });
+      if (updatedBook) {
+        booksRef.current = nextBooks;
+        setBooks(nextBooks);
+      }
+
+      const deviceId = await getActiveSyncEngine()?.getDeviceIdIfReady();
+      const sesOp = createSessionSyncOp(
+        session,
+        updatedBook ?? booksRef.current.find((b) => b.id === bookId),
+        deviceId
+      );
+      const enqueued = await enqueueSerialized(sessionWriteQueueRef, () =>
+        saveSessionAndBookWithSync(session, updatedBook, sesOp ? [sesOp] : [])
+      );
+      if (enqueued) notifyLocalSyncMutation();
     },
-    [mutateBook]
+    []
   );
 
   const exportBackup = useCallback(
@@ -572,6 +725,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
     await clearAllLibraryData();
     booksRef.current = [];
     bookmarksRef.current = [];
+    highlightsRef.current = [];
     sessionsRef.current = [];
     setBooks([]);
     setBookmarks([]);

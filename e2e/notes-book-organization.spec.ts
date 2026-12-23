@@ -230,7 +230,7 @@ test.describe('Step 3 — Book-Specific Notes & Highlights Organization', () => 
 
     const hlCount = await page.evaluate(async () => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const q = indexedDB.open('imthereader-library', 1);
+        const q = indexedDB.open('imthereader-library');
         q.onsuccess = () => resolve(q.result);
         q.onerror = () => reject(q.error);
       });
@@ -245,7 +245,7 @@ test.describe('Step 3 — Book-Specific Notes & Highlights Organization', () => 
     // 7. Unavailable book file handling -> deletes Alpha file binary cleanly and verifies inline notice on Notes page
     await page.evaluate(async () => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const q = indexedDB.open('imthereader-library', 1);
+        const q = indexedDB.open('imthereader-library');
         q.onsuccess = () => resolve(q.result);
         q.onerror = () => reject(q.error);
       });

@@ -192,7 +192,7 @@ async function clearStorage(page: Page) {
 async function readStoreAll<T>(page: Page, storeName: string): Promise<T[]> {
   return page.evaluate(async (name) => {
     return new Promise<T[]>((resolve, reject) => {
-      const req = indexedDB.open('imthereader-library', 1);
+      const req = indexedDB.open('imthereader-library');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;

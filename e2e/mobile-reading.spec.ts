@@ -134,7 +134,7 @@ async function readBooks(page: Page): Promise<BookSummaryRow[]> {
   return page.evaluate(
     () =>
       new Promise<BookSummaryRow[]>((resolve, reject) => {
-        const req = indexedDB.open('imthereader-library', 1);
+        const req = indexedDB.open('imthereader-library');
         req.onsuccess = () => {
           const tx = req.result.transaction('books', 'readonly');
           const g = tx.objectStore('books').getAll();

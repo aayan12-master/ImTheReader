@@ -140,7 +140,7 @@ async function importAndOpenFirstBook(
 async function readBooks(page: Page): Promise<IndexedBookRecord[]> {
   return page.evaluate(async () => {
     return new Promise<IndexedBookRecord[]>((resolve, reject) => {
-      const req = indexedDB.open('imthereader-library', 1);
+      const req = indexedDB.open('imthereader-library');
       req.onerror = () => reject(req.error);
       req.onsuccess = () => {
         const db = req.result;
