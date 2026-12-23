@@ -6,7 +6,7 @@ interface IndexedBookRecord {
   title: string;
   author: string;
   description: string;
-  format: 'epub' | 'pdf' | 'txt';
+  format: 'epub' | 'txt';
   fileSize: number;
   sha256?: string;
   addedAt: number;
@@ -381,101 +381,23 @@ test.describe('Automatic Book Description Extraction', () => {
     ).toBeVisible();
   });
 
-  test('PDF with selectable text skips title/copyright pages and extracts meaningful opening prose', async ({
+  test('rejects unsupported PDF files cleanly without adding them to the shelf', async ({
     page,
   }) => {
     await page.goto('/');
     await clearAppStorage(page);
     await page.reload();
 
-    const pdfBuffer = buildPdfBuffer({
-      title: 'The Clockwork Estuary',
-      author: 'Mara Sterling',
-      pages: [
-        [
-          { text: 'The Clockwork Estuary', y: 660, fontSize: 20 },
-          { text: 'By Mara Sterling', y: 620, fontSize: 13 },
-          { text: 'Copyright © 2025 Peninsula House. All rights reserved.', y: 200, fontSize: 10 },
-          { text: 'ISBN 978-1-4028-9462-6', y: 180, fontSize: 10 },
-        ],
-        [
-          { text: 'The Clockwork Estuary', y: 760, fontSize: 9 },
-          { text: 'Chapter 1', y: 700, fontSize: 16 },
-          {
-            text: 'Every autumn, migratory shorebirds gather along the brick locks of the northern',
-            y: 665,
-          },
-          {
-            text: 'canal before crossing the wider Atlantic bay. Naturalists spend dawn hours',
-            y: 649,
-          },
-          {
-            text: 'counting flocks and charting how tidal gates regulate coastal silt across marshes.',
-            y: 633,
-          },
-          { text: '2', y: 20, fontSize: 9 },
-        ],
-      ],
-    });
-
-    await importSingleFile(page, {
-      name: 'clockwork-estuary.pdf',
+    await page.getByRole('button', { name: /Import/i }).first().click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.locator('input[type="file"]').setInputFiles({
+      name: 'rejected-document.pdf',
       mimeType: 'application/pdf',
-      buffer: pdfBuffer,
+      buffer: Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8'),
     });
-
-    const books = await readBooksFromIndexedDb(page);
-    expect(books).toHaveLength(1);
-    const desc = books[0].description;
-    expect(desc).toContain('migratory shorebirds gather along the brick locks');
-    expect(desc).not.toContain('Copyright');
-    expect(desc).not.toContain('978-1-4028-9462-6');
-    expect(desc).not.toContain('Imported PDF document');
-
-    await page.goto('/#/');
-    await expect(
-      page.getByText(/migratory shorebirds gather along the brick locks/i)
-    ).toBeVisible();
-
-    await page.goto('/#/library');
-    await page.getByRole('button', { name: 'List view' }).click();
-    await expect(
-      page.getByText(/migratory shorebirds gather along the brick locks/i)
-    ).toBeVisible();
-  });
-
-  test('PDF with little or no extractable text leaves description empty without fake placeholders', async ({
-    page,
-  }) => {
-    await page.goto('/');
-    await clearAppStorage(page);
-    await page.reload();
-
-    const sparsePdf = buildPdfBuffer({
-      title: 'Scanned Atlas Plates',
-      pages: [
-        [{ text: 'Page 1', y: 24, fontSize: 9 }],
-        [],
-      ],
-    });
-
-    await importSingleFile(page, {
-      name: 'scanned-atlas-plates.pdf',
-      mimeType: 'application/pdf',
-      buffer: sparsePdf,
-    });
-
-    const books = await readBooksFromIndexedDb(page);
-    expect(books).toHaveLength(1);
-    expect(books[0].description).toBe('');
-
-    await page.goto('/#/');
-    await expect(page.getByText('Scanned Atlas Plates').first()).toBeVisible();
-    await expect(page.getByText(/Imported PDF document/i)).toHaveCount(0);
-
-    await page.goto(`/#/book/${books[0].id}`);
-    await expect(page.getByRole('heading', { name: 'Scanned Atlas Plates' })).toBeVisible();
-    await expect(page.getByText(/Imported PDF document/i)).toHaveCount(0);
+    await expect(dialog.getByRole('alert')).toContainText(/not a supported format/i);
+    await expect(await readBooksFromIndexedDb(page)).toHaveLength(0);
   });
 
   test('pre-existing imported books retain their stored descriptions and metadata untouched', async ({

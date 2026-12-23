@@ -29,7 +29,7 @@ export type ReadingUIAction =
   | { type: 'TOGGLE_BOTH' }
   | { type: 'TAP_TOGGLE_MOBILE' }
   | { type: 'SET_SETTINGS_OPEN'; open: boolean }
-  | { type: 'SET_POPUP_OPEN'; open: boolean }
+  | { type: 'SET_POPUP_OPEN'; open: boolean; keepTop?: boolean }
   | { type: 'SET_SELECTING'; selecting: boolean }
   | { type: 'IDLE_TIMEOUT'; keepTop: boolean; keepBottom: boolean };
 
@@ -117,8 +117,18 @@ export function readingUIReducer(
         topVisible: action.open && canHide ? true : state.topVisible,
       };
     case 'SET_POPUP_OPEN':
-      if (state.popupOpen === action.open) return state;
-      return { ...state, popupOpen: action.open };
+      if (
+        state.popupOpen === action.open &&
+        (!action.keepTop || !canHide || state.topVisible)
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        popupOpen: action.open,
+        topVisible:
+          action.open && action.keepTop && canHide ? true : state.topVisible,
+      };
     case 'SET_SELECTING':
       if (Boolean(state.selecting) === action.selecting) return state;
       return { ...state, selecting: action.selecting };
@@ -182,6 +192,15 @@ export function useImmersiveReaderUI({
   const sidebarOpenRef = useRef(sidebarOpen);
   sidebarOpenRef.current = sidebarOpen;
 
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
+
+  const popupOpenRef = useRef(popupOpen);
+  popupOpenRef.current = popupOpen;
+
+  const selectingRef = useRef(selecting);
+  selectingRef.current = selecting;
+
   const topHoveredRef = useRef(false);
   const bottomHoveredRef = useRef(false);
   const idleTimerRef = useRef<number | null>(null);
@@ -203,13 +222,25 @@ export function useImmersiveReaderUI({
       (!cur.topVisible && !cur.bottomVisible) ||
       cur.settingsOpen ||
       cur.popupOpen ||
-      cur.selecting
+      cur.selecting ||
+      settingsOpenRef.current ||
+      popupOpenRef.current ||
+      sidebarOpenRef.current ||
+      selectingRef.current
     ) {
       return;
     }
 
     idleTimerRef.current = window.setTimeout(() => {
       idleTimerRef.current = null;
+      if (
+        settingsOpenRef.current ||
+        popupOpenRef.current ||
+        sidebarOpenRef.current ||
+        selectingRef.current
+      ) {
+        return;
+      }
       dispatch({
         type: 'IDLE_TIMEOUT',
         keepTop: topHoveredRef.current,
@@ -227,18 +258,16 @@ export function useImmersiveReaderUI({
   }, [settingsOpen]);
 
   useEffect(() => {
-    dispatch({ type: 'SET_POPUP_OPEN', open: popupOpen || sidebarOpen });
+    dispatch({
+      type: 'SET_POPUP_OPEN',
+      open: popupOpen || sidebarOpen,
+      keepTop: sidebarOpen,
+    });
   }, [popupOpen, sidebarOpen]);
 
   useEffect(() => {
     dispatch({ type: 'SET_SELECTING', selecting });
   }, [selecting]);
-
-  useEffect(() => {
-    if (sidebarOpen && canAutoHideChrome(stateRef.current)) {
-      dispatch({ type: 'SHOW_TOP' });
-    }
-  }, [sidebarOpen]);
 
   useEffect(() => {
     scheduleIdleTimer();

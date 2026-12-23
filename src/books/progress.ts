@@ -5,34 +5,6 @@ export function clampPercentage(value: number, min = 0, max = 100): number {
 }
 
 /**
- * Computes PDF reading completion percentage.
- * Multi-page PDFs use page progress (1..numPages).
- * Single-page PDFs never mark 100% immediately on open; scrollable zoomed pages
- * progress along scroll depth and reach 100% near the bottom, while unscrollable
- * single-page opens report 50% (staying in 'currently_reading').
- */
-export function computePdfProgressPercentage(params: {
-  page: number;
-  numPages: number;
-  maxScroll?: number;
-  scrollRatio?: number;
-}): number {
-  const safePages = Math.max(1, params.numPages);
-  if (safePages === 1) {
-    const maxScroll = Math.max(0, params.maxScroll ?? 0);
-    if (maxScroll > 16) {
-      const ratio = Math.max(0, Math.min(1, params.scrollRatio ?? 0));
-      if (ratio >= 0.88) return 100;
-      return Math.max(10, Math.min(95, Math.round(10 + ratio * 85)));
-    }
-    return 50;
-  }
-
-  const clampedPage = Math.max(1, Math.min(safePages, params.page));
-  return clampPercentage((clampedPage / safePages) * 100, 1, 100);
-}
-
-/**
  * Computes TXT reading progress across single-chapter and multi-chapter books
  * in both paginated and scrolled reading flows.
  */

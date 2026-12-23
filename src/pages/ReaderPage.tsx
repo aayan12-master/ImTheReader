@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  CornerUpLeft,
   Highlighter,
   Info,
   ListTree,
@@ -24,7 +25,6 @@ import type {
   Bookmark,
   Highlight,
   HighlightColorId,
-  PdfHighlightRect,
   ReaderNavigationRequest,
   SearchMatch,
   TocItem,
@@ -33,6 +33,11 @@ import {
   DUPLICATE_BOOKMARK_MESSAGE,
   findDuplicateBookmark,
 } from '../books/bookmarks';
+import {
+  popNavHistory,
+  pushNavHistory,
+  type EpubNavHistoryEntry,
+} from '../books/epubLinks';
 import { createVisibleReadingStopwatch } from '../books/stateHelpers';
 import { getBookFileBuffer } from '../storage/db';
 import { useLibrary } from '../context/LibraryContext';
@@ -42,10 +47,6 @@ import {
   EpubReaderView,
   type ReaderEngineHandle,
 } from '../components/reader/EpubReaderView';
-import {
-  PdfReaderView,
-  type PdfReaderHandle,
-} from '../components/reader/PdfReaderView';
 import {
   TxtReaderView,
   type TxtReaderHandle,
@@ -81,12 +82,6 @@ type PendingSelectionMeta =
       format: 'epub';
       cfiRange: string;
       locationLabel: string;
-      percentage: number;
-    }
-  | {
-      format: 'pdf';
-      pageNumber: number;
-      rects: PdfHighlightRect[];
       percentage: number;
     }
   | {
@@ -160,6 +155,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const [editingHighlight, setEditingHighlight] = useState<Highlight | null>(
     null
   );
+  const [navHistory, setNavHistory] = useState<EpubNavHistoryEntry[]>([]);
 
   const {
     ui,
@@ -182,7 +178,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   });
 
   const epubRef = useRef<ReaderEngineHandle>(null);
-  const pdfRef = useRef<PdfReaderHandle>(null);
   const txtRef = useRef<TxtReaderHandle>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
@@ -190,6 +185,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const highlightPopoverRef = useRef<HTMLDivElement>(null);
   const selectionDraftRef = useRef<SelectionDraft | null>(null);
   selectionDraftRef.current = selectionDraft;
+  const pendingMetaRef = useRef<PendingSelectionMeta | null>(null);
+  pendingMetaRef.current = pendingMeta;
+  const popoverInteractionAtRef = useRef(0);
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
   const sidebarOpenRef = useRef(sidebarOpen);
@@ -200,6 +198,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   liveLocationRef.current = liveLocation;
   const bookmarksRef = useRef(bookmarks);
   bookmarksRef.current = bookmarks;
+  const navHistoryRef = useRef<EpubNavHistoryEntry[]>([]);
+  navHistoryRef.current = navHistory;
+  const suppressPopStateCountRef = useRef(0);
   const highlightsRef = useRef(highlights);
   highlightsRef.current = highlights;
   const bookmarkToastTimerRef = useRef<number | undefined>(undefined);
@@ -289,7 +290,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       requestKey,
       kind,
       cfi: jump.cfi ?? hl?.cfiRange ?? bm?.location.cfi,
-      page: jump.page ?? hl?.pageNumber ?? bm?.location.page,
+      page: jump.page ?? bm?.location.page,
       scrollRatio: jump.ratio ?? bm?.location.scrollRatio,
       chapterIndex:
         jump.chapter ?? hl?.chapterIndex ?? bm?.location.chapterIndex,
@@ -298,7 +299,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       paragraphIndex: jump.paragraph ?? bm?.location.paragraphIndex,
       highlightId: jump.highlightId,
       bookmarkId: jump.bookmarkId,
-      pdfRects: hl?.pdfRects,
     };
   }, [bookId, jump]);
 
@@ -319,6 +319,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     setPendingMeta(null);
     setHasActiveSelection(false);
     setIframeSelectionActive(false);
+    setNavHistory([]);
+    navHistoryRef.current = [];
+    suppressPopStateCountRef.current = 0;
     if (!uiRef.current.immersive) {
       showBoth();
     }
@@ -526,7 +529,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const clearSelectionOverlay = useCallback(() => {
     window.getSelection()?.removeAllRanges();
     epubRef.current?.clearSelection();
-    pdfRef.current?.clearSelection();
     txtRef.current?.clearSelection();
   }, []);
 
@@ -583,6 +585,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     if (!selectionDraft) return;
     const onPointerDownCapture = (e: PointerEvent) => {
       if (isEventInsideHighlightToolbar(e, highlightPopoverRef.current)) {
+        popoverInteractionAtRef.current = Date.now();
         return;
       }
 
@@ -606,13 +609,15 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         }
       }
 
-      const tol = e.pointerType === 'touch' ? 8 : 2;
+      const tol = e.pointerType === 'touch' ? 16 : 2;
+      const belowTol = e.pointerType === 'touch' ? 28 : tol;
       if (
         isPointInsideActiveSelection(
           window.getSelection(),
           e.clientX,
           e.clientY,
-          tol
+          tol,
+          belowTol
         )
       ) {
         return;
@@ -673,21 +678,20 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     if (!book) return;
     dismissSelectionDraft();
     if (book.format === 'epub') epubRef.current?.prev();
-    else if (book.format === 'pdf') pdfRef.current?.prev();
-    else txtRef.current?.prev();
+    else if (book.format === 'txt') txtRef.current?.prev();
   }, [book, dismissSelectionDraft]);
 
   const handleNext = useCallback(() => {
     if (!book) return;
     dismissSelectionDraft();
     if (book.format === 'epub') epubRef.current?.next();
-    else if (book.format === 'pdf') pdfRef.current?.next();
-    else txtRef.current?.next();
+    else if (book.format === 'txt') txtRef.current?.next();
   }, [book, dismissSelectionDraft]);
 
   // Keyboard navigation & immersive controls shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F11') return;
       if (e.key === 'Escape') {
         handleEscapeKey();
         return;
@@ -702,10 +706,22 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       ) {
         return;
       }
-      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+      if (
+        (e.key === 'ArrowRight' || e.key === 'PageDown') &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
         e.preventDefault();
         handleNext();
-      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      } else if (
+        (e.key === 'ArrowLeft' || e.key === 'PageUp') &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
         e.preventDefault();
         handlePrev();
       } else if (
@@ -763,6 +779,14 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         return;
       }
 
+      // While exploring a temporary internal EPUB link reference, update live UI
+      // without overwriting the user's saved permanent reading progress.
+      if (navHistoryRef.current.length > 0) {
+        pendingProgressRef.current = null;
+        window.clearTimeout(progressFlushTimerRef.current);
+        return;
+      }
+
       pendingProgressRef.current = { bookId, loc };
       window.clearTimeout(progressFlushTimerRef.current);
       progressFlushTimerRef.current = window.setTimeout(() => {
@@ -771,6 +795,136 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     },
     [bookId, updateProgress, flushPendingProgress]
   );
+
+  const handleInternalLinkNavigate = useCallback(
+    (entry: EpubNavHistoryEntry) => {
+      if (entry.bookId !== bookId) return;
+      dismissSelectionDraft();
+
+      // Persist the exact pre-jump reading location before entering temporary
+      // reference mode so a refresh on the target never corrupts saved progress.
+      if (navHistoryRef.current.length === 0) {
+        window.clearTimeout(progressFlushTimerRef.current);
+        progressFlushTimerRef.current = undefined;
+        pendingProgressRef.current = null;
+        const sourceLoc: BookLocation = {
+          cfi: entry.sourceCfi,
+          label: entry.sourceLabel ?? liveLocationRef.current?.label ?? 'Opening',
+          percentage:
+            entry.sourcePercentage ??
+            liveLocationRef.current?.percentage ??
+            0,
+        };
+        committedInitialLocBookIdRef.current = bookId;
+        void updateProgress(bookId, sourceLoc);
+      }
+
+      const nextStack = pushNavHistory(navHistoryRef.current, entry);
+      navHistoryRef.current = nextStack;
+      setNavHistory(nextStack);
+
+      try {
+        const curState =
+          window.history.state && typeof window.history.state === 'object'
+            ? (window.history.state as Record<string, unknown>)
+            : {};
+        window.history.pushState(
+          {
+            ...curState,
+            imthereaderEpubBookId: bookId,
+            imthereaderEpubNavDepth: nextStack.length,
+          },
+          '',
+          window.location.href
+        );
+      } catch {
+        // Ignore history API restrictions in sandboxed frames
+      }
+    },
+    [bookId, dismissSelectionDraft, updateProgress]
+  );
+
+  const handleReturnToPreviousLocation = useCallback(
+    (fromPopState = false) => {
+      const current = navHistoryRef.current;
+      const { entry, rest } = popNavHistory(current);
+      if (!entry || entry.bookId !== bookId) return;
+
+      dismissSelectionDraft();
+      navHistoryRef.current = rest;
+      setNavHistory(rest);
+
+      const restoredLoc: BookLocation = {
+        cfi: entry.sourceCfi,
+        label: entry.sourceLabel ?? liveLocationRef.current?.label ?? 'Opening',
+        percentage:
+          entry.sourcePercentage ?? liveLocationRef.current?.percentage ?? 0,
+      };
+      liveLocationRef.current = restoredLoc;
+      setLiveLocation(restoredLoc);
+      if (entry.sourceHref) {
+        setActiveHrefOrIndex(entry.sourceHref);
+      }
+
+      // Restore normal reading-progress persistence once all reference jumps are popped
+      if (rest.length === 0) {
+        window.clearTimeout(progressFlushTimerRef.current);
+        progressFlushTimerRef.current = undefined;
+        pendingProgressRef.current = null;
+        void updateProgress(bookId, restoredLoc);
+      }
+
+      epubRef.current?.goToCfiOrTarget(entry.sourceCfi, { kind: 'return' });
+
+      if (!fromPopState) {
+        try {
+          const state = window.history.state as {
+            imthereaderEpubBookId?: string;
+            imthereaderEpubNavDepth?: number;
+          } | null;
+          if (
+            state?.imthereaderEpubBookId === bookId &&
+            typeof state.imthereaderEpubNavDepth === 'number' &&
+            state.imthereaderEpubNavDepth > 0
+          ) {
+            suppressPopStateCountRef.current += 1;
+            window.history.back();
+          }
+        } catch {
+          // Ignore history API restrictions
+        }
+      }
+    },
+    [bookId, dismissSelectionDraft, updateProgress]
+  );
+
+  // Sync browser Back navigation with the EPUB internal-link history stack
+  // without interfering with hash routes outside this book.
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      if (suppressPopStateCountRef.current > 0) {
+        suppressPopStateCountRef.current -= 1;
+        return;
+      }
+      if (navHistoryRef.current.length === 0) return;
+      const top = navHistoryRef.current[navHistoryRef.current.length - 1];
+      if (!top || top.bookId !== bookId) return;
+      const state = e.state as {
+        imthereaderEpubBookId?: string;
+        imthereaderEpubNavDepth?: number;
+      } | null;
+      const depth =
+        state?.imthereaderEpubBookId === bookId &&
+        typeof state.imthereaderEpubNavDepth === 'number'
+          ? state.imthereaderEpubNavDepth
+          : 0;
+      if (depth < navHistoryRef.current.length) {
+        handleReturnToPreviousLocation(true);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [bookId, handleReturnToPreviousLocation]);
 
   const handleEpubCacheLocations = useCallback(
     (json: string) => {
@@ -797,30 +951,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         format: 'epub',
         cfiRange,
         locationLabel,
-        percentage,
-      });
-    },
-    []
-  );
-
-  const handlePdfSelectText = useCallback(
-    ({
-      draft,
-      pageNumber,
-      rects,
-      percentage,
-    }: {
-      draft: SelectionDraft;
-      pageNumber: number;
-      rects: PdfHighlightRect[];
-      percentage: number;
-    }) => {
-      setEditingHighlight(null);
-      setSelectionDraft(draft);
-      setPendingMeta({
-        format: 'pdf',
-        pageNumber,
-        rects,
         percentage,
       });
     },
@@ -856,6 +986,54 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     },
     []
   );
+
+  const handleReaderSelectionCleared = useCallback(() => {
+    if (!selectionDraftRef.current || pendingMetaRef.current === null) return;
+    if (Date.now() - popoverInteractionAtRef.current < 350) return;
+    if (
+      document.activeElement &&
+      highlightPopoverRef.current?.contains(document.activeElement)
+    ) {
+      return;
+    }
+    dismissSelectionDraft();
+  }, [dismissSelectionDraft]);
+
+  // Reposition the open HighlightPopover cleanly when viewport or panel geometry changes,
+  // preserving the user's selected Range, color, and typed note intact.
+  useEffect(() => {
+    if (!selectionDraft || pendingMeta === null) return;
+    let rafId = 0;
+    const scheduleReposition = () => {
+      window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        const coords =
+          book?.format === 'epub'
+            ? epubRef.current?.getSelectionCoords?.()
+            : txtRef.current?.getSelectionCoords?.();
+        if (!coords) return;
+        setSelectionDraft((prev) => {
+          if (!prev) return prev;
+          if (
+            Math.abs(prev.x - coords.x) < 1 &&
+            Math.abs(prev.y - coords.y) < 1 &&
+            prev.bottom === coords.bottom
+          ) {
+            return prev;
+          }
+          return { ...prev, x: coords.x, y: coords.y, bottom: coords.bottom };
+        });
+      });
+    };
+    window.addEventListener('resize', scheduleReposition);
+    window.visualViewport?.addEventListener('resize', scheduleReposition);
+    scheduleReposition();
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', scheduleReposition);
+      window.visualViewport?.removeEventListener('resize', scheduleReposition);
+    };
+  }, [selectionDraft !== null, pendingMeta !== null, sidebarOpen, book?.format]);
 
   const handleReaderClickHighlight = useCallback(
     (hl: Highlight, coords: { x: number; y: number }) => {
@@ -945,20 +1123,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         locationLabel: pendingMeta.locationLabel,
         percentage: pendingMeta.percentage,
       };
-    } else if (pendingMeta.format === 'pdf') {
-      newHighlight = {
-        id: `hl-${crypto.randomUUID()}`,
-        bookId: book.id,
-        quote: selectionDraft.quote,
-        note,
-        color,
-        createdAt: now,
-        updatedAt: now,
-        pageNumber: pendingMeta.pageNumber,
-        pdfRects: pendingMeta.rects,
-        locationLabel: `Page ${pendingMeta.pageNumber}`,
-        percentage: pendingMeta.percentage,
-      };
     } else {
       newHighlight = {
         id: `hl-${crypto.randomUUID()}`,
@@ -990,8 +1154,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     dismissSelectionDraft();
     if (book.format === 'epub' && item.href) {
       epubRef.current?.goToCfiOrTarget(item.href, { kind: 'toc' });
-    } else if (book.format === 'pdf' && item.page) {
-      pdfRef.current?.goToPage(item.page);
     } else if (book.format === 'txt' && item.chapterIndex !== undefined) {
       txtRef.current?.goToChapter(item.chapterIndex);
     }
@@ -1023,11 +1185,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       if (epubTarget) {
         epubRef.current?.goToCfiOrTarget(epubTarget, { kind: 'bookmark' });
       }
-    } else if (book.format === 'pdf') {
-      pdfRef.current?.navigateToTarget({
-        ...req,
-        page: bm.location.page ?? 1,
-      });
     } else if (book.format === 'txt') {
       txtRef.current?.navigateToTarget({
         ...req,
@@ -1046,22 +1203,15 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       kind: 'highlight',
       highlightId: hl.id,
       cfi: hl.cfiRange,
-      page: hl.pageNumber,
       chapterIndex: hl.chapterIndex,
       charOffset: hl.startOffset,
       endOffset: hl.endOffset,
-      pdfRects: hl.pdfRects,
     };
 
     if (book.format === 'epub' && hl.cfiRange) {
       epubRef.current?.goToCfiOrTarget(hl.cfiRange, {
         kind: 'highlight',
         highlightId: hl.id,
-      });
-    } else if (book.format === 'pdf') {
-      pdfRef.current?.navigateToTarget({
-        ...req,
-        page: hl.pageNumber ?? 1,
       });
     } else if (book.format === 'txt') {
       txtRef.current?.navigateToTarget({
@@ -1075,8 +1225,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const handleSearch = async (query: string): Promise<SearchMatch[]> => {
     if (!book) return [];
     if (book.format === 'epub') return (await epubRef.current?.search(query)) ?? [];
-    if (book.format === 'pdf') return (await pdfRef.current?.search(query)) ?? [];
-    return (await txtRef.current?.search(query)) ?? [];
+    if (book.format === 'txt') return (await txtRef.current?.search(query)) ?? [];
+    return [];
   };
 
   const handleSelectSearchMatch = (match: SearchMatch) => {
@@ -1085,12 +1235,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
     const requestKey = `search-${match.id}-${++navCounterRef.current}`;
     if (book.format === 'epub' && match.cfi) {
       epubRef.current?.goToCfiOrTarget(match.cfi, { kind: 'search' });
-    } else if (book.format === 'pdf' && match.page) {
-      pdfRef.current?.navigateToTarget({
-        requestKey,
-        kind: 'search',
-        page: match.page,
-      });
     } else if (book.format === 'txt' && match.chapterIndex !== undefined) {
       txtRef.current?.navigateToTarget({
         requestKey,
@@ -1103,6 +1247,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   };
 
   const openSidebarTab = (tab: SidebarTab) => {
+    dismissSelectionDraft();
     if (sidebarOpen && sidebarTab === tab) {
       setSidebarOpen(false);
     } else {
@@ -1145,7 +1290,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
           <h1 className="font-editorial text-2xl font-semibold">
             {bufferError ? 'Could not load book' : 'Book not found'}
           </h1>
-          <p className="text-sm opacity-75">
+          <p style={{ color: tokens.secondaryText }} className="text-sm">
             {bufferError ?? 'This title is not present in your local library.'}
           </p>
           <button
@@ -1155,7 +1300,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
               backgroundColor: tokens.primaryText,
               color: tokens.background,
             }}
-            className="rounded-xl px-5 py-2.5 text-sm font-medium"
+            className="rounded-xl px-5 py-2.5 min-h-[44px] text-sm font-medium"
           >
             Return to Library
           </button>
@@ -1168,6 +1313,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
   const bottomShown = ui.bottomVisible;
   const panelTopOffsetPx = topShown ? toolbarHeights.top + 12 : 0;
   const panelBottomOffsetPx = bottomShown ? toolbarHeights.bottom + 12 : 0;
+  const iconHoverCls = tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10';
+  const focusRingColor = tokens.isDark ? '#F5EEE6' : '#191715';
 
   const handleRootPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType && e.pointerType !== 'mouse') return;
@@ -1184,10 +1331,15 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       data-native-fullscreen={isNativeFullscreen ? 'true' : 'false'}
       data-browser-fullscreen={isBrowserFullscreen ? 'true' : 'false'}
       onPointerMove={handleRootPointerMove}
-      style={{
-        backgroundColor: tokens.background,
-        color: tokens.primaryText,
-      }}
+      style={
+        {
+          backgroundColor: tokens.background,
+          color: tokens.primaryText,
+          '--reader-focus-ring': focusRingColor,
+          '--reader-sel-bg': tokens.selectionBg,
+          '--reader-sel-text': tokens.selectionText,
+        } as React.CSSProperties
+      }
       className="reader-shell w-full select-none relative"
     >
       {/* Screen-reader / keyboard reveal skip button when controls are hidden */}
@@ -1234,7 +1386,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
               type="button"
               onClick={() => navigate({ name: 'book', bookId: book.id })}
               aria-label="Back to book details"
-              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-xl hover:bg-black/10 transition-colors shrink-0"
+              className={`inline-flex h-11 min-w-[40px] min-[390px]:min-w-[44px] [@media(max-height:450px)]:h-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-xl ${iconHoverCls} transition-colors shrink-0`}
             >
               <ArrowLeft className="h-4 w-4" />
               <span className="hidden md:inline text-xs font-medium">
@@ -1253,8 +1405,12 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                   sidebarOpen && sidebarTab === 'toc'
                     ? tokens.surfaceElevated
                     : 'transparent',
+                borderColor:
+                  sidebarOpen && sidebarTab === 'toc'
+                    ? tokens.accentColor
+                    : 'transparent',
               }}
-              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors shrink-0"
+              className={`inline-flex h-11 min-w-[40px] min-[390px]:min-w-[44px] [@media(max-height:450px)]:h-10 items-center justify-center rounded-xl border ${iconHoverCls} transition-colors shrink-0`}
             >
               <ListTree className="h-4 w-4" />
             </button>
@@ -1284,8 +1440,12 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                   sidebarOpen && sidebarTab === 'search'
                     ? tokens.surfaceElevated
                     : 'transparent',
+                borderColor:
+                  sidebarOpen && sidebarTab === 'search'
+                    ? tokens.accentColor
+                    : 'transparent',
               }}
-              className="hidden min-[430px]:inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className={`hidden min-[430px]:inline-flex h-11 min-w-[44px] [@media(max-height:450px)]:h-10 items-center justify-center rounded-xl border ${iconHoverCls} transition-colors`}
             >
               <Search className="h-4 w-4" />
             </button>
@@ -1301,8 +1461,12 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                   sidebarOpen && sidebarTab === 'annotations'
                     ? tokens.surfaceElevated
                     : 'transparent',
+                borderColor:
+                  sidebarOpen && sidebarTab === 'annotations'
+                    ? tokens.accentColor
+                    : 'transparent',
               }}
-              className="hidden min-[350px]:inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className={`hidden min-[350px]:inline-flex h-11 min-w-[40px] min-[390px]:min-w-[44px] [@media(max-height:450px)]:h-10 items-center justify-center rounded-xl border ${iconHoverCls} transition-colors`}
             >
               <Highlighter className="h-4 w-4" />
             </button>
@@ -1316,8 +1480,11 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                 color: isCurrentPositionBookmarked
                   ? tokens.accentColor
                   : undefined,
+                borderColor: isCurrentPositionBookmarked
+                  ? tokens.accentColor
+                  : 'transparent',
               }}
-              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className={`inline-flex h-11 min-w-[40px] min-[390px]:min-w-[44px] [@media(max-height:450px)]:h-10 items-center justify-center rounded-xl border ${iconHoverCls} transition-colors`}
             >
               <BookmarkIcon
                 className={`h-4 w-4 ${
@@ -1336,12 +1503,16 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                 })
               }
               aria-label="Reading theme and typography settings"
+              aria-expanded={settingsOpen}
               style={{
                 backgroundColor: settingsOpen
                   ? tokens.surfaceElevated
                   : 'transparent',
+                borderColor: settingsOpen
+                  ? tokens.accentColor
+                  : 'transparent',
               }}
-              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1 rounded-xl hover:bg-black/10 transition-colors"
+              className={`inline-flex h-11 min-w-[40px] min-[390px]:min-w-[44px] [@media(max-height:450px)]:h-10 sm:w-auto sm:px-2.5 items-center justify-center gap-1 rounded-xl border ${iconHoverCls} transition-colors`}
             >
               <Type className="h-4 w-4" />
               <span className="hidden sm:inline text-xs font-medium">Aa</span>
@@ -1360,7 +1531,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                   ? 'Exit immersive mode (T toggles toolbars)'
                   : 'Immersive fullscreen mode (T toggles toolbars)'
               }
-              className="inline-flex h-9 w-9 min-[420px]:h-10 min-[420px]:w-10 items-center justify-center rounded-xl hover:bg-black/10 transition-colors"
+              className={`inline-flex h-11 min-w-[40px] min-[390px]:min-w-[44px] [@media(max-height:450px)]:h-10 items-center justify-center rounded-xl ${iconHoverCls} transition-colors`}
             >
               {ui.immersive || isNativeFullscreen ? (
                 <Minimize2 className="h-4 w-4" />
@@ -1386,8 +1557,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
             onClick={handlePrev}
             aria-label="Previous page"
             style={{ color: tokens.secondaryText }}
-            className={`hidden md:flex absolute left-2 z-10 h-12 w-10 items-center justify-center rounded-xl hover:opacity-100 hover:bg-black/10 focus-visible:opacity-100 transition-all motion-reduce:transition-none ${
-              topShown || bottomShown ? 'opacity-35' : 'opacity-0'
+            className={`hidden md:flex absolute left-2 z-10 h-12 w-11 items-center justify-center rounded-xl hover:opacity-100 ${iconHoverCls} focus-visible:opacity-100 transition-all motion-reduce:transition-none ${
+              topShown || bottomShown ? 'opacity-75' : 'opacity-0'
             }`}
           >
             <ChevronLeft className="h-6 w-6" />
@@ -1395,7 +1566,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
 
           <div className="flex-1 h-full min-w-0 md:px-10">
             {!buffer ? (
-              <div className="h-full flex items-center justify-center text-xs uppercase tracking-widest opacity-60">
+              <div className="h-full flex items-center justify-center text-xs uppercase tracking-widest" style={{ color: tokens.secondaryText }}>
                 Loading book…
               </div>
             ) : book.format === 'epub' ? (
@@ -1422,25 +1593,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                 onSelectionActivityChange={setIframeSelectionActive}
                 onScrollActivity={handleScrollActivity}
                 onShortcutKey={handleReaderShortcutKey}
+                onInternalLinkNavigate={handleInternalLinkNavigate}
+                onSelectionCleared={handleReaderSelectionCleared}
               />
-            ) : book.format === 'pdf' ? (
-              <PdfReaderView
-                key={book.id}
-                ref={pdfRef}
-                bookRecord={book}
-                buffer={buffer}
-                readerSettings={settings.reader}
-                tokens={tokens}
-                highlights={bookHighlights}
-                initialJump={initialJump}
-                onTocLoaded={setToc}
-                onLocationChange={handleLocationChange}
-                onSelectText={handlePdfSelectText}
-                onClickHighlight={handleReaderClickHighlight}
-                onTapToggleChrome={onReaderSurfaceTap}
-                onScrollActivity={handleScrollActivity}
-              />
-            ) : (
+            ) : book.format === 'txt' ? (
               <TxtReaderView
                 key={book.id}
                 ref={txtRef}
@@ -1455,8 +1611,30 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
                 onSelectText={handleTxtSelectText}
                 onClickHighlight={handleReaderClickHighlight}
                 onTapToggleChrome={onReaderSurfaceTap}
+                onSelectionCleared={handleReaderSelectionCleared}
                 onScrollActivity={handleScrollActivity}
               />
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center p-6 text-center gap-3">
+                <p className="font-editorial text-xl font-semibold">
+                  PDF reading is no longer supported
+                </p>
+                <p style={{ color: tokens.secondaryText }} className="text-sm max-w-md">
+                  This library entry is a legacy PDF file. Your notes, bookmarks,
+                  and metadata remain safely stored and are never deleted.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate({ name: 'book', bookId: book.id })}
+                  style={{
+                    backgroundColor: tokens.primaryText,
+                    color: tokens.background,
+                  }}
+                  className="rounded-xl px-4 py-2.5 min-h-[44px] text-xs font-medium"
+                >
+                  Back to book details
+                </button>
+              </div>
             )}
           </div>
 
@@ -1466,8 +1644,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
             onClick={handleNext}
             aria-label="Next page"
             style={{ color: tokens.secondaryText }}
-            className={`hidden md:flex absolute right-2 z-10 h-12 w-10 items-center justify-center rounded-xl hover:opacity-100 hover:bg-black/10 focus-visible:opacity-100 transition-all motion-reduce:transition-none ${
-              topShown || bottomShown ? 'opacity-35' : 'opacity-0'
+            className={`hidden md:flex absolute right-2 z-10 h-12 w-11 items-center justify-center rounded-xl hover:opacity-100 ${iconHoverCls} focus-visible:opacity-100 transition-all motion-reduce:transition-none ${
+              topShown || bottomShown ? 'opacity-75' : 'opacity-0'
             }`}
           >
             <ChevronRight className="h-6 w-6" />
@@ -1534,8 +1712,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
         }`}
       >
         <div
-          className="h-0.5 w-full bg-black/10"
+          className="h-1 w-full"
+          style={{ backgroundColor: tokens.borderColor }}
           role="progressbar"
+          aria-label="Reading progress"
           aria-valuenow={activeLocation?.percentage ?? 0}
           aria-valuemin={0}
           aria-valuemax={100}
@@ -1554,7 +1734,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
             type="button"
             onClick={handlePrev}
             aria-label="Previous page"
-            className="inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 font-medium hover:bg-black/10 min-h-[44px] min-w-[44px] [@media(max-height:450px)]:min-h-[38px] shrink-0"
+            className={`inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 font-medium ${iconHoverCls} min-h-[44px] min-w-[44px] [@media(max-height:450px)]:min-h-[38px] shrink-0`}
             style={{ color: tokens.primaryText }}
           >
             <ChevronLeft className="h-4 w-4" />
@@ -1563,6 +1743,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
 
           <div
             className="min-w-0 flex-1 flex items-center justify-center gap-1.5 overflow-hidden"
+            style={{ color: tokens.secondaryText }}
             aria-live={
               settings.accessibility.announcePageChanges ? 'polite' : 'off'
             }
@@ -1570,8 +1751,11 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
             <span className="truncate min-w-0">
               {activeLocation?.label || 'Opening'}
             </span>
-            <span className="opacity-50 shrink-0">·</span>
-            <span className="tabular-nums font-medium shrink-0">
+            <span aria-hidden="true" className="shrink-0">·</span>
+            <span
+              style={{ color: tokens.primaryText }}
+              className="tabular-nums font-medium shrink-0"
+            >
               {activeLocation?.percentage ?? 0}%
             </span>
           </div>
@@ -1580,7 +1764,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
             type="button"
             onClick={handleNext}
             aria-label="Next page"
-            className="inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 font-medium hover:bg-black/10 min-h-[44px] min-w-[44px] [@media(max-height:450px)]:min-h-[38px] shrink-0"
+            className={`inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 font-medium ${iconHoverCls} min-h-[44px] min-w-[44px] [@media(max-height:450px)]:min-h-[38px] shrink-0`}
             style={{ color: tokens.primaryText }}
           >
             <span className="hidden sm:inline">Next</span>
@@ -1588,6 +1772,42 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
           </button>
         </div>
       </footer>
+
+      {/* Contextual Return to Previous Reading Position control (EPUB internal links) */}
+      {book.format === 'epub' && navHistory.length > 0 && (
+        <button
+          type="button"
+          data-return-position="true"
+          data-reader-control="true"
+          data-history-depth={navHistory.length}
+          onClick={() => handleReturnToPreviousLocation(false)}
+          aria-label="Return to previous reading position"
+          style={{
+            bottom: bottomShown
+              ? `${toolbarHeights.bottom + 12}px`
+              : 'max(16px, env(safe-area-inset-bottom, 0px))',
+            backgroundColor: tokens.toolbarBg,
+            color: tokens.primaryText,
+            borderColor: tokens.borderColor,
+          }}
+          className="fixed left-3 sm:left-5 z-30 inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium shadow-lg hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 transition-[bottom,transform,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
+        >
+          <CornerUpLeft
+            className="h-4 w-4 shrink-0"
+            style={{ color: tokens.accentColor }}
+          />
+          <span>Back</span>
+          {navHistory.length > 1 && (
+            <span
+              style={{ color: tokens.secondaryText }}
+              className="tabular-nums text-[11px]"
+              aria-hidden="true"
+            >
+              ({navHistory.length})
+            </span>
+          )}
+        </button>
+      )}
 
       {/* Floating Bookmark Status Toast */}
       {bookmarkToast && (
@@ -1639,7 +1859,6 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({ bookId, jump }) => {
       <ReaderSettingsPanel
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        format={book.format}
         tokens={tokens}
       />
     </div>

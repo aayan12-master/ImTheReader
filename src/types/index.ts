@@ -1,4 +1,4 @@
-export type BookFormat = 'epub' | 'pdf' | 'txt';
+export type BookFormat = 'epub' | 'txt';
 
 export type ReadingStatus = 'want_to_read' | 'currently_reading' | 'completed';
 
@@ -30,7 +30,6 @@ export type FontFamilyId =
 export type ColumnWidthId = 'narrow' | 'medium' | 'wide' | 'full';
 export type TextAlignId = 'left' | 'justify';
 export type EpubFlowMode = 'paginated' | 'scrolled';
-export type PdfViewMode = 'single' | 'continuous';
 
 export interface HighlightColorToken {
   id: HighlightColorId;
@@ -56,7 +55,6 @@ export interface ReadingThemeTokens {
   accentColor: string;
   toolbarBg: string;
   borderColor: string;
-  pdfFilter: string;
   highlightColors: Record<HighlightColorId, HighlightColorToken>;
 }
 
@@ -70,9 +68,6 @@ export interface ReaderSettings {
   columnWidth: ColumnWidthId;
   textAlign: TextAlignId;
   epubFlow: EpubFlowMode;
-  pdfMode: PdfViewMode;
-  pdfScale: number; // 0.75..2.0
-  pdfAdaptTheme: boolean;
   autoHideToolbar: boolean;
 }
 
@@ -102,7 +97,7 @@ export interface BookLocation {
   percentage: number;
   // Format-specific locator
   cfi?: string; // EPUB CFI
-  page?: number; // PDF 1-based page or TXT 1-based page
+  page?: number; // TXT 1-based page
   totalPages?: number;
   chapterIndex?: number; // TXT chapter index
   paragraphIndex?: number; // TXT anchor paragraph
@@ -123,7 +118,6 @@ export interface ReaderNavigationRequest {
   paragraphIndex?: number;
   highlightId?: string;
   bookmarkId?: string;
-  pdfRects?: PdfHighlightRect[];
 }
 
 export interface BookRecord {
@@ -161,13 +155,6 @@ export interface Bookmark {
   createdAt: number;
 }
 
-export interface PdfHighlightRect {
-  left: number; // 0..1 normalized
-  top: number; // 0..1 normalized
-  width: number; // 0..1 normalized
-  height: number; // 0..1 normalized
-}
-
 export interface Highlight {
   id: string;
   bookId: string;
@@ -178,8 +165,6 @@ export interface Highlight {
   updatedAt: number;
   // Format-specific anchor
   cfiRange?: string; // EPUB
-  pageNumber?: number; // PDF
-  pdfRects?: PdfHighlightRect[]; // PDF
   chapterIndex?: number; // TXT
   startOffset?: number; // TXT character offset within chapter
   endOffset?: number; // TXT character offset within chapter

@@ -141,30 +141,64 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
     }
   };
 
+  const normalizeHref = (raw?: string): string => {
+    if (!raw) return '';
+    const base = raw.split('#')[0].replace(/^\/+/, '');
+    try {
+      return decodeURIComponent(base);
+    } catch {
+      return base;
+    }
+  };
+
   const renderTocItems = (items: TocItem[], depth = 0): React.ReactNode =>
-    items.map((item) => {
+    items.map((item, idx) => {
+      const activeStr =
+        typeof activeTocHrefOrIndex === 'string'
+          ? normalizeHref(activeTocHrefOrIndex)
+          : '';
+      const itemHrefStr = normalizeHref(item.href);
       const isCurrent =
         activeTocHrefOrIndex !== undefined &&
-        (item.href === activeTocHrefOrIndex ||
+        ((item.href !== undefined && item.href === activeTocHrefOrIndex) ||
+          (activeStr !== '' &&
+            itemHrefStr !== '' &&
+            (itemHrefStr === activeStr ||
+              itemHrefStr.endsWith(`/${activeStr}`) ||
+              activeStr.endsWith(`/${itemHrefStr}`))) ||
           item.chapterIndex === activeTocHrefOrIndex ||
           item.page === activeTocHrefOrIndex);
       return (
-        <div key={item.id}>
+        <div key={`${item.id}-${depth}-${idx}`}>
           <button
             type="button"
+            aria-current={isCurrent ? 'location' : undefined}
+            disabled={
+              item.href === undefined &&
+              item.chapterIndex === undefined &&
+              item.page === undefined
+            }
             onClick={() => onSelectToc(item)}
             style={{
               paddingLeft: `${12 + depth * 14}px`,
               backgroundColor: isCurrent ? tokens.surfaceElevated : 'transparent',
               color: isCurrent ? tokens.primaryText : tokens.secondaryText,
+              borderLeftWidth: '3px',
+              borderLeftStyle: 'solid',
+              borderLeftColor: isCurrent ? tokens.accentColor : 'transparent',
             }}
-            className="w-full text-left rounded-lg py-2 pr-3 text-sm hover:opacity-100 transition-colors flex items-center justify-between gap-2"
+            className={`w-full text-left rounded-lg py-2 pr-3 min-h-[44px] sm:min-h-0 text-sm transition-colors flex items-center justify-between gap-2 ${
+              tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/5'
+            }`}
           >
             <span className={`truncate ${isCurrent ? 'font-semibold' : ''}`}>
               {item.label}
             </span>
             {item.page && (
-              <span className="text-[11px] tabular-nums opacity-65 shrink-0">
+              <span
+                style={{ color: tokens.secondaryText }}
+                className="text-[11px] tabular-nums shrink-0"
+              >
                 p.{item.page}
               </span>
             )}
@@ -222,14 +256,20 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
           style={{ borderColor: tokens.borderColor }}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.14em] opacity-65">
+            <span
+              style={{ color: tokens.secondaryText }}
+              className="text-[11px] font-semibold uppercase tracking-[0.14em]"
+            >
               Reader Panel
             </span>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close reader panel"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg opacity-75 hover:opacity-100 hover:bg-black/10 transition-colors shrink-0"
+              style={{ color: tokens.primaryText }}
+              className={`inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-lg transition-colors shrink-0 ${
+                tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10'
+              }`}
             >
               <X className="h-4 w-4" />
             </button>
@@ -248,14 +288,20 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                 <button
                   key={tab}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => onTabChange(tab)}
                   style={{
                     backgroundColor: active
                       ? tokens.surfaceElevated
                       : 'transparent',
                     color: active ? tokens.primaryText : tokens.secondaryText,
+                    borderBottomWidth: '2px',
+                    borderBottomStyle: 'solid',
+                    borderBottomColor: active
+                      ? tokens.accentColor
+                      : 'transparent',
                   }}
-                  className="inline-flex items-center justify-center gap-0.5 sm:gap-1 rounded-lg px-1 sm:px-1.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-[11px] sm:text-xs font-medium min-w-0 transition-colors"
+                  className="inline-flex items-center justify-center gap-0.5 sm:gap-1 rounded-lg px-1 sm:px-1.5 py-2 sm:py-1.5 min-h-[44px] sm:min-h-[38px] text-[11px] sm:text-xs font-medium min-w-0 transition-colors"
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">{label}</span>
@@ -281,7 +327,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
           {activeTab === 'toc' && (
             <div className="space-y-1">
               {toc.length === 0 ? (
-                <p className="text-xs opacity-70 p-2">
+                <p style={{ color: tokens.secondaryText }} className="text-xs p-2">
                   No embedded table of contents found in this edition.
                 </p>
               ) : (
@@ -294,16 +340,24 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
             <div className="space-y-5">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
+                  <span
+                    style={{ color: tokens.secondaryText }}
+                    className="text-[11px] font-semibold uppercase tracking-widest"
+                  >
                     Book Reflections
                   </span>
                   {notesSaved && notesDraft === bookNotes ? (
-                    <span className="text-[11px] opacity-75">Saved</span>
+                    <span style={{ color: tokens.secondaryText }} className="text-[11px] font-medium">
+                      Saved
+                    </span>
                   ) : notesDraft !== bookNotes ? (
-                    <span className="text-[11px] opacity-75">Unsaved draft</span>
+                    <span style={{ color: tokens.accentColor }} className="text-[11px] font-medium">
+                      Unsaved draft
+                    </span>
                   ) : null}
                 </div>
                 <textarea
+                  aria-label="Book reflections"
                   value={notesDraft}
                   onChange={(e) => {
                     setNotesDraft(e.target.value);
@@ -328,8 +382,9 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                     style={{
                       backgroundColor: tokens.surfaceElevated,
                       borderColor: tokens.borderColor,
+                      color: tokens.primaryText,
                     }}
-                    className="rounded-lg border px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-medium"
+                    className="rounded-lg border px-3 py-2 sm:py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium hover:brightness-95"
                   >
                     Save Note
                   </button>
@@ -340,11 +395,14 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                 className="border-t pt-4 space-y-2.5"
                 style={{ borderColor: tokens.borderColor }}
               >
-                <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
+                <span
+                  style={{ color: tokens.secondaryText }}
+                  className="text-[11px] font-semibold uppercase tracking-widest block"
+                >
                   Highlights ({highlights.length})
                 </span>
                 {highlights.length === 0 ? (
-                  <p className="text-xs opacity-70">
+                  <p style={{ color: tokens.secondaryText }} className="text-xs">
                     Select any text in the reading pane to highlight and attach
                     a note.
                   </p>
@@ -371,12 +429,18 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                             “{hl.quote}”
                           </p>
                           {hl.note && (
-                            <p className="mt-1.5 text-xs opacity-85">
+                            <p
+                              style={{ color: tokens.primaryText }}
+                              className="mt-1.5 text-xs"
+                            >
                               {hl.note}
                             </p>
                           )}
                         </button>
-                        <div className="flex items-center justify-between text-[11px] opacity-65 pt-1">
+                        <div
+                          style={{ color: tokens.secondaryText }}
+                          className="flex items-center justify-between text-[11px] pt-1"
+                        >
                           <span className="truncate pr-2">
                             {hl.locationLabel}
                           </span>
@@ -384,7 +448,10 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                             type="button"
                             onClick={() => onDeleteHighlight(hl.id)}
                             aria-label="Delete highlight"
-                            className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-lg hover:bg-black/10 hover:opacity-100 shrink-0"
+                            style={{ color: tokens.secondaryText }}
+                            className={`inline-flex h-11 w-11 sm:h-7 sm:w-7 items-center justify-center rounded-lg shrink-0 ${
+                              tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10'
+                            }`}
                           >
                             <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                           </button>
@@ -405,15 +472,16 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                 style={{
                   backgroundColor: tokens.surfaceElevated,
                   borderColor: tokens.borderColor,
+                  color: tokens.primaryText,
                 }}
-                className="w-full flex items-center justify-center gap-2 rounded-xl border py-2.5 min-h-[44px] sm:min-h-0 text-xs font-medium"
+                className="w-full flex items-center justify-center gap-2 rounded-xl border py-2.5 min-h-[44px] sm:min-h-[38px] text-xs font-medium hover:brightness-95"
               >
                 <Plus className="h-3.5 w-3.5" />
                 Bookmark Current Position
               </button>
 
               {bookmarks.length === 0 ? (
-                <p className="text-xs opacity-70 pt-2">
+                <p style={{ color: tokens.secondaryText }} className="text-xs pt-2">
                   No bookmarks saved in this book yet.
                 </p>
               ) : (
@@ -435,7 +503,10 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                         <p className="text-xs font-medium truncate">
                           {bm.title}
                         </p>
-                        <p className="text-[11px] opacity-65">
+                        <p
+                          style={{ color: tokens.secondaryText }}
+                          className="text-[11px]"
+                        >
                           {bm.location.label || `${bm.location.percentage}%`}
                         </p>
                       </button>
@@ -443,7 +514,10 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                         type="button"
                         onClick={() => onDeleteBookmark(bm.id)}
                         aria-label="Remove bookmark"
-                        className="inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-lg opacity-65 hover:opacity-100 hover:bg-black/10 shrink-0"
+                        style={{ color: tokens.secondaryText }}
+                        className={`inline-flex h-11 w-11 sm:h-7 sm:w-7 items-center justify-center rounded-lg shrink-0 ${
+                          tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10'
+                        }`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -468,7 +542,7 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                     borderColor: tokens.borderColor,
                     color: tokens.primaryText,
                   }}
-                  className="flex-1 min-w-0 rounded-xl border px-3 py-2 text-base sm:text-xs"
+                  className="flex-1 min-w-0 rounded-xl border px-3 py-2 min-h-[44px] sm:min-h-[38px] text-base sm:text-xs"
                 />
                 <button
                   type="submit"
@@ -477,14 +551,14 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                     backgroundColor: tokens.primaryText,
                     color: tokens.background,
                   }}
-                  className="rounded-xl px-3.5 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium disabled:opacity-50 shrink-0"
+                  className="rounded-xl px-3.5 py-2 min-h-[44px] sm:min-h-[38px] text-xs font-medium disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
                 >
                   {searching ? '...' : 'Find'}
                 </button>
               </form>
 
               {hasSearched && !searching && (
-                <p className="text-[11px] opacity-70">
+                <p style={{ color: tokens.secondaryText }} className="text-[11px]">
                   {results.length}{' '}
                   {results.length === 1 ? 'match found' : 'matches found'}
                 </p>
@@ -500,9 +574,12 @@ export const ReaderSidebar: React.FC<ReaderSidebarProps> = ({
                       backgroundColor: tokens.background,
                       borderColor: tokens.borderColor,
                     }}
-                    className="w-full text-left rounded-xl border p-3 hover:opacity-90 transition-opacity"
+                    className="w-full text-left rounded-xl border p-3 hover:brightness-95 transition-[filter]"
                   >
-                    <p className="text-[11px] font-medium opacity-70 mb-1">
+                    <p
+                      style={{ color: tokens.secondaryText }}
+                      className="text-[11px] font-medium mb-1"
+                    >
                       {match.locationLabel}
                     </p>
                     <p className="font-editorial text-xs leading-relaxed line-clamp-3">

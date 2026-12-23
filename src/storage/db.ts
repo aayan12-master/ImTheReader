@@ -229,6 +229,7 @@ export async function saveSession(session: ReadingSession): Promise<void> {
 export interface PreparedRestoreBook {
   localBookId: string;
   verifiedSha256: string;
+  description?: string;
   applyProgress: boolean;
   progress: BackupBookProgress;
   bookmarks: Bookmark[];
@@ -240,6 +241,7 @@ export interface AppliedRestoreCounts {
   restoredBooksCount: number;
   restoredBookmarksCount: number;
   restoredHighlightsCount: number;
+  restoredNotesCount: number;
   restoredSessionsCount: number;
 }
 
@@ -267,6 +269,7 @@ export async function applyBackupRestoreToDb(
       restoredBooksCount: 0,
       restoredBookmarksCount: 0,
       restoredHighlightsCount: 0,
+      restoredNotesCount: 0,
       restoredSessionsCount: 0,
     };
   }
@@ -294,6 +297,7 @@ export async function applyBackupRestoreToDb(
   let restoredBooksCount = 0;
   let restoredBookmarksCount = 0;
   let restoredHighlightsCount = 0;
+  let restoredNotesCount = 0;
   let restoredSessionsCount = 0;
 
   for (const item of preparedBooks) {
@@ -399,14 +403,22 @@ export async function applyBackupRestoreToDb(
         : parseIsoTimestamp(item.progress.completedAt)
       : localBook.completedAt;
 
+    const mergedPersonalNotes = mergePersonalNotesNonDestructively(
+      localBook.personalNotes ?? '',
+      item.progress.personalNotes ?? ''
+    );
+    if (mergedPersonalNotes.trim() !== (localBook.personalNotes ?? '').trim()) {
+      restoredNotesCount += 1;
+    }
+
     const updatedBook: BookRecord = {
       ...localBook,
-      contentSha256: item.verifiedSha256,
+      ...(item.verifiedSha256 ? { contentSha256: item.verifiedSha256 } : {}),
+      ...(!localBook.description && item.description
+        ? { description: item.description }
+        : {}),
       isFavorite: localBook.isFavorite || item.progress.isFavorite,
-      personalNotes: mergePersonalNotesNonDestructively(
-        localBook.personalNotes ?? '',
-        item.progress.personalNotes ?? ''
-      ),
+      personalNotes: mergedPersonalNotes,
       readingSeconds: Math.max(
         (localBook.readingSeconds ?? 0) + addedSessionSeconds,
         item.progress.readingSeconds ?? 0
@@ -434,6 +446,7 @@ export async function applyBackupRestoreToDb(
     restoredBooksCount,
     restoredBookmarksCount,
     restoredHighlightsCount,
+    restoredNotesCount,
     restoredSessionsCount,
   };
 }

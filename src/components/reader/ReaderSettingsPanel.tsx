@@ -9,7 +9,6 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  BookFormat,
   ColumnWidthId,
   ReadingThemeTokens,
 } from '../../types';
@@ -24,14 +23,12 @@ import {
 interface ReaderSettingsPanelProps {
   open: boolean;
   onClose: () => void;
-  format: BookFormat;
   tokens: ReadingThemeTokens;
 }
 
 export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
   open,
   onClose,
-  format,
   tokens,
 }) => {
   const { settings, updateReaderSettings, resetReaderDefaults } = useTheme();
@@ -59,12 +56,12 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
         {/* Mobile grab handle */}
         <div className="md:hidden mx-auto h-1 w-10 rounded-full bg-current opacity-20 -mt-1 mb-1" />
 
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div>
             <h2 className="font-editorial text-lg font-semibold">
               Reading Environment
             </h2>
-            <p className="text-xs opacity-70">
+            <p style={{ color: tokens.secondaryText }} className="text-xs">
               Applies to all reading pages, separate from site mode
             </p>
           </div>
@@ -72,7 +69,9 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close reading settings"
-            className="rounded-lg p-2 hover:bg-black/10 transition-colors"
+            className={`inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg transition-colors ${
+              tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10'
+            }`}
           >
             <X className="h-4 w-4" />
           </button>
@@ -80,7 +79,10 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
 
         {/* 6 Reading Themes */}
         <section className="space-y-2.5">
-          <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
+          <span
+            style={{ color: tokens.secondaryText }}
+            className="text-[11px] font-semibold uppercase tracking-widest block"
+          >
             Page Theme
           </span>
           <div className="grid grid-cols-2 min-[350px]:grid-cols-3 gap-2">
@@ -91,14 +93,15 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={selected}
                   onClick={() => updateReaderSettings({ readingTheme: id })}
                   style={{
                     backgroundColor: t.background,
                     color: t.primaryText,
                     borderColor: selected ? t.accentColor : t.borderColor,
                   }}
-                  className={`relative rounded-xl border-2 px-3 py-2.5 text-left transition-transform ${
-                    selected ? 'scale-[1.01]' : 'opacity-90 hover:opacity-100'
+                  className={`relative rounded-xl border-2 px-3 py-2.5 min-h-[44px] text-left transition-transform ${
+                    selected ? 'scale-[1.01]' : 'hover:scale-[1.01]'
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -121,91 +124,17 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
           </div>
         </section>
 
-        {/* Format-Specific Layout Controls */}
-        {format === 'pdf' ? (
-          <section className="space-y-4 border-t pt-4" style={{ borderColor: tokens.borderColor }}>
-            <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
-              PDF Layout
-            </span>
-
-            <div className="grid grid-cols-2 gap-2">
-              {(['single', 'continuous'] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => updateReaderSettings({ pdfMode: mode })}
-                  style={{
-                    borderColor:
-                      r.pdfMode === mode
-                        ? tokens.accentColor
-                        : tokens.borderColor,
-                    backgroundColor:
-                      r.pdfMode === mode
-                        ? tokens.surfaceElevated
-                        : 'transparent',
-                  }}
-                  className="rounded-xl border px-3 py-2 min-h-[42px] sm:min-h-0 text-xs font-medium capitalize"
-                >
-                  {mode === 'single' ? 'Single Page' : 'Continuous Scroll'}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium">Zoom</span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  aria-label="Zoom out"
-                  onClick={() =>
-                    updateReaderSettings({
-                      pdfScale: Math.max(0.6, +(r.pdfScale - 0.15).toFixed(2)),
-                    })
-                  }
-                  style={{ borderColor: tokens.borderColor }}
-                  className="rounded-lg border p-2 hover:bg-black/5"
-                >
-                  <Minus className="h-3.5 w-3.5" />
-                </button>
-                <span className="w-12 text-center text-xs tabular-nums font-medium">
-                  {Math.round(r.pdfScale * 100)}%
-                </span>
-                <button
-                  type="button"
-                  aria-label="Zoom in"
-                  onClick={() =>
-                    updateReaderSettings({
-                      pdfScale: Math.min(2.2, +(r.pdfScale + 0.15).toFixed(2)),
-                    })
-                  }
-                  style={{ borderColor: tokens.borderColor }}
-                  className="rounded-lg border p-2 hover:bg-black/5"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-
-            <label className="flex items-center justify-between gap-3 cursor-pointer text-xs">
-              <span>Adapt PDF paper to page theme</span>
-              <input
-                type="checkbox"
-                checked={r.pdfAdaptTheme}
-                onChange={(e) =>
-                  updateReaderSettings({ pdfAdaptTheme: e.target.checked })
-                }
-                className="h-4 w-4 accent-[#C4867B]"
-              />
-            </label>
-          </section>
-        ) : (
-          <>
-            {/* Reading Flow Mode (EPUB & TXT) */}
+        {/* Typography & Page Flow Controls (EPUB & TXT) */}
+        <>
+          {/* Reading Flow Mode (EPUB & TXT) */}
             <section
               className="space-y-2.5 border-t pt-4"
               style={{ borderColor: tokens.borderColor }}
             >
-              <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
+              <span
+                style={{ color: tokens.secondaryText }}
+                className="text-[11px] font-semibold uppercase tracking-widest block"
+              >
                 Page Flow
               </span>
               <div className="grid grid-cols-2 gap-2">
@@ -213,6 +142,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                   <button
                     key={flow}
                     type="button"
+                    aria-pressed={r.epubFlow === flow}
                     onClick={() => updateReaderSettings({ epubFlow: flow })}
                     style={{
                       borderColor:
@@ -224,7 +154,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                           ? tokens.surfaceElevated
                           : 'transparent',
                     }}
-                    className="rounded-xl border px-3 py-2 min-h-[42px] sm:min-h-0 text-xs font-medium capitalize"
+                    className="rounded-xl border px-3 py-2 min-h-[44px] sm:min-h-[38px] text-xs font-medium capitalize"
                   >
                     {flow === 'paginated' ? 'Paginated Pages' : 'Continuous Scroll'}
                   </button>
@@ -237,7 +167,10 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
               className="space-y-2.5 border-t pt-4"
               style={{ borderColor: tokens.borderColor }}
             >
-              <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
+              <span
+                style={{ color: tokens.secondaryText }}
+                className="text-[11px] font-semibold uppercase tracking-widest block"
+              >
                 Typeface
               </span>
               <div className="grid grid-cols-2 gap-2">
@@ -247,6 +180,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                     <button
                       key={font.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() =>
                         updateReaderSettings({ fontFamily: font.id })
                       }
@@ -259,7 +193,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                           ? tokens.surfaceElevated
                           : 'transparent',
                       }}
-                      className="rounded-xl border px-3 py-2 text-left text-xs font-medium truncate"
+                      className="rounded-xl border px-3 py-2 min-h-[44px] sm:min-h-[38px] text-left text-xs font-medium truncate"
                     >
                       {font.label}
                     </button>
@@ -279,13 +213,16 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                   <button
                     type="button"
                     aria-label="Decrease font size"
+                    disabled={r.fontSize <= 14}
                     onClick={() =>
                       updateReaderSettings({
                         fontSize: Math.max(14, r.fontSize - 1),
                       })
                     }
                     style={{ borderColor: tokens.borderColor }}
-                    className="rounded-lg border p-2 hover:bg-black/5"
+                    className={`inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg border disabled:opacity-45 disabled:cursor-not-allowed ${
+                      tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/5'
+                    }`}
                   >
                     <Minus className="h-3.5 w-3.5" />
                   </button>
@@ -295,13 +232,16 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                   <button
                     type="button"
                     aria-label="Increase font size"
+                    disabled={r.fontSize >= 28}
                     onClick={() =>
                       updateReaderSettings({
                         fontSize: Math.min(28, r.fontSize + 1),
                       })
                     }
                     style={{ borderColor: tokens.borderColor }}
-                    className="rounded-lg border p-2 hover:bg-black/5"
+                    className={`inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg border disabled:opacity-45 disabled:cursor-not-allowed ${
+                      tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/5'
+                    }`}
                   >
                     <Plus className="h-3.5 w-3.5" />
                   </button>
@@ -311,7 +251,10 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
               <label className="block space-y-1.5">
                 <div className="flex justify-between text-xs">
                   <span>Line Height</span>
-                  <span className="tabular-nums opacity-75">
+                  <span
+                    style={{ color: tokens.secondaryText }}
+                    className="tabular-nums font-medium"
+                  >
                     {r.lineHeight.toFixed(2)}
                   </span>
                 </div>
@@ -324,14 +267,18 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                   onChange={(e) =>
                     updateReaderSettings({ lineHeight: Number(e.target.value) })
                   }
-                  className="w-full accent-[#C4867B]"
+                  style={{ accentColor: tokens.accentColor }}
+                  className="w-full"
                 />
               </label>
 
               <label className="block space-y-1.5">
                 <div className="flex justify-between text-xs">
                   <span>Letter Spacing</span>
-                  <span className="tabular-nums opacity-75">
+                  <span
+                    style={{ color: tokens.secondaryText }}
+                    className="tabular-nums font-medium"
+                  >
                     {r.letterSpacing.toFixed(2)}em
                   </span>
                 </div>
@@ -346,14 +293,18 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                       letterSpacing: Number(e.target.value),
                     })
                   }
-                  className="w-full accent-[#C4867B]"
+                  style={{ accentColor: tokens.accentColor }}
+                  className="w-full"
                 />
               </label>
 
               <label className="block space-y-1.5">
                 <div className="flex justify-between text-xs">
                   <span>Paragraph Spacing</span>
-                  <span className="tabular-nums opacity-75">
+                  <span
+                    style={{ color: tokens.secondaryText }}
+                    className="tabular-nums font-medium"
+                  >
                     {r.paragraphSpacing.toFixed(1)}em
                   </span>
                 </div>
@@ -368,7 +319,8 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                       paragraphSpacing: Number(e.target.value),
                     })
                   }
-                  className="w-full accent-[#C4867B]"
+                  style={{ accentColor: tokens.accentColor }}
+                  className="w-full"
                 />
               </label>
             </section>
@@ -378,7 +330,10 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
               className="space-y-3 border-t pt-4"
               style={{ borderColor: tokens.borderColor }}
             >
-              <span className="text-[11px] font-semibold uppercase tracking-widest opacity-70">
+              <span
+                style={{ color: tokens.secondaryText }}
+                className="text-[11px] font-semibold uppercase tracking-widest block"
+              >
                 Measure & Alignment
               </span>
 
@@ -388,6 +343,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                     <button
                       key={col}
                       type="button"
+                      aria-pressed={r.columnWidth === col}
                       onClick={() =>
                         updateReaderSettings({ columnWidth: col })
                       }
@@ -401,7 +357,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                             ? tokens.surfaceElevated
                             : 'transparent',
                       }}
-                      className="rounded-lg border py-1.5 px-1 min-h-[40px] sm:min-h-0 text-xs font-medium truncate"
+                      className="rounded-lg border py-1.5 px-1 min-h-[44px] sm:min-h-[36px] text-xs font-medium truncate"
                     >
                       {COLUMN_WIDTH_MAP[col].label}
                     </button>
@@ -412,6 +368,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
+                  aria-pressed={r.textAlign === 'left'}
                   onClick={() => updateReaderSettings({ textAlign: 'left' })}
                   style={{
                     borderColor:
@@ -423,12 +380,13 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                         ? tokens.surfaceElevated
                         : 'transparent',
                   }}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border py-2 text-xs font-medium"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border py-2 min-h-[44px] sm:min-h-[38px] text-xs font-medium"
                 >
                   <AlignLeft className="h-3.5 w-3.5" /> Left
                 </button>
                 <button
                   type="button"
+                  aria-pressed={r.textAlign === 'justify'}
                   onClick={() => updateReaderSettings({ textAlign: 'justify' })}
                   style={{
                     borderColor:
@@ -440,14 +398,13 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
                         ? tokens.surfaceElevated
                         : 'transparent',
                   }}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border py-2 text-xs font-medium"
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border py-2 min-h-[44px] sm:min-h-[38px] text-xs font-medium"
                 >
                   <AlignJustify className="h-3.5 w-3.5" /> Justify
                 </button>
               </div>
             </section>
           </>
-        )}
 
         <div
           className="border-t pt-4 flex items-center justify-between"
@@ -456,7 +413,8 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
           <button
             type="button"
             onClick={resetReaderDefaults}
-            className="inline-flex items-center gap-1.5 text-xs opacity-75 hover:opacity-100"
+            style={{ color: tokens.secondaryText }}
+            className="inline-flex items-center gap-1.5 text-xs font-medium min-h-[44px] sm:min-h-[36px] px-2 -ml-2 rounded-lg hover:underline"
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset typography
           </button>
@@ -467,7 +425,7 @@ export const ReaderSettingsPanel: React.FC<ReaderSettingsPanelProps> = ({
               backgroundColor: tokens.primaryText,
               color: tokens.background,
             }}
-            className="rounded-xl px-4 py-2 min-h-[42px] sm:min-h-0 text-xs font-medium"
+            className="rounded-xl px-4 py-2 min-h-[44px] sm:min-h-[38px] text-xs font-medium"
           >
             Done
           </button>

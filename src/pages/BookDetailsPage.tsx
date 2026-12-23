@@ -363,7 +363,6 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
                           bookId: libraryBook.id,
                           jump: {
                             cfi: hl.cfiRange,
-                            page: hl.pageNumber,
                             chapter: hl.chapterIndex,
                             offset: hl.startOffset,
                             highlightId: hl.id,

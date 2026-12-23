@@ -301,15 +301,14 @@ async function uploadBackupFile(
 }
 
 test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
-  test('exports metadata-only JSON for EPUB, PDF & TXT and restores exact positions, bookmarks, highlights, and preferences across clean profiles', async ({
+  test('exports metadata-only JSON for EPUB & TXT and restores exact positions, bookmarks, highlights, and preferences across clean profiles', async ({
     browser,
   }) => {
     const epubBuffer = await buildSampleEpubBuffer();
-    const pdfBuffer = buildSamplePdfBuffer();
     const txtBuffer = buildSampleTxtBuffer();
 
     // ------------------------------------------------------------------
-    // Context 1: Create reading state across all 3 formats & export JSON
+    // Context 1: Create reading state across EPUB & TXT & export JSON
     // ------------------------------------------------------------------
     const exportCtx = await browser.newContext({ acceptDownloads: true });
     const exportPage = await exportCtx.newPage();
@@ -357,49 +356,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     await expect(epubHlPopover).toBeVisible({ timeout: 10_000 });
     await epubHlPopover.getByRole('button', { name: 'Save Highlight' }).click();
 
-    // 2) PDF -> Page 3 bookmark + highlight
-    await importBookToLibrary(
-      exportPage,
-      {
-        name: 'specimen.pdf',
-        mimeType: 'application/pdf',
-        buffer: pdfBuffer,
-      },
-      true
-    );
-    await expect(
-      exportPage.locator('[data-pdf-page="1"] .textLayer span').first()
-    ).toBeVisible({ timeout: 15_000 });
-    await exportPage.getByRole('button', { name: 'Next page' }).first().click();
-    await exportPage.getByRole('button', { name: 'Next page' }).first().click();
-    await expect(
-      exportPage.locator('[data-pdf-page="3"] .textLayer span').first()
-    ).toBeVisible({ timeout: 15_000 });
-    await exportPage
-      .getByRole('button', { name: 'Bookmark current location' })
-      .click();
-    const p3TargetSpan = exportPage
-      .locator('[data-pdf-page="3"] .textLayer span')
-      .filter({ hasText: 'PDF Page Three Highlight Anchor' })
-      .first();
-    await p3TargetSpan.evaluate((el) => {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const sel = window.getSelection()!;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      el.closest('[data-pdf-page]')!.dispatchEvent(
-        new MouseEvent('mouseup', { bubbles: true })
-      );
-    });
-    const pdfHlPopover = exportPage.locator('[data-highlight-popover="true"]');
-    await expect(pdfHlPopover).toBeVisible();
-    await pdfHlPopover.getByRole('button', { name: 'Save Highlight' }).click();
-    await expect(
-      exportPage.locator('[data-pdf-page="3"] [data-highlight-id]')
-    ).toBeVisible();
-
-    // 3) TXT -> Chapter 2 bookmark + highlight
+    // 2) TXT -> Chapter 2 bookmark + highlight
     await importBookToLibrary(
       exportPage,
       {
@@ -447,7 +404,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     await txtHlPopover.getByRole('button', { name: 'Save Highlight' }).click();
     await expect(txtPara.locator('mark')).toBeVisible();
 
-    // Wait for IndexedDB persistence of all 3 books + bookmarks + highlights
+    // Wait for IndexedDB persistence of EPUB & TXT books + bookmarks + highlights
     await exportPage.waitForFunction(async () => {
       return await new Promise<boolean>((resolve) => {
         const req = indexedDB.open('imthereader-library', 1);
@@ -458,17 +415,13 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
           const mReq = tx.objectStore('bookmarks').getAll();
           const hReq = tx.objectStore('highlights').getAll();
           tx.oncomplete = () => {
-            const pdf = (bReq.result as Array<{ format: string; progress: { page?: number } }>).find(
-              (b) => b.format === 'pdf'
-            );
             const txt = (bReq.result as Array<{ format: string; progress: { chapterIndex?: number; charOffset?: number } }>).find(
               (b) => b.format === 'txt'
             );
             resolve(
-              bReq.result.length === 3 &&
-                mReq.result.length === 3 &&
-                hReq.result.length === 3 &&
-                pdf?.progress.page === 3 &&
+              bReq.result.length === 2 &&
+                mReq.result.length === 2 &&
+                hReq.result.length === 2 &&
                 txt?.progress.chapterIndex === 1 &&
                 (txt?.progress.charOffset ?? 0) > 0
             );
@@ -528,7 +481,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     expect(backupObj.preferences.reader.readingTheme).toBe('sepia');
     expect(backupObj.preferences.reader.fontFamily).toBe('jetbrains_mono');
     expect(backupObj.preferences.reader.fontSize).toBe(23);
-    expect(backupObj.books).toHaveLength(3);
+    expect(backupObj.books).toHaveLength(2);
     for (const b of backupObj.books) {
       expect(b.identity.sha256).toMatch(/^[0-9a-f]{64}$/);
       expect(b.bookmarks).toHaveLength(1);
@@ -544,16 +497,13 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     const restorePage = await restoreCtx.newPage();
     await restorePage.setViewportSize({ width: 1440, height: 900 });
 
-    // A) Upload backup before any books exist -> reports all 3 unavailable & creates no fake books
+    // A) Upload backup before any books exist -> reports all 2 unavailable & creates no fake books
     await restorePage.goto('/#/settings');
     await uploadBackupFile(restorePage, exported.filename, exported.text);
     const prePreview = restorePage.getByTestId('restore-preview');
     await expect(prePreview).toBeVisible();
     await expect(restorePage.getByTestId('unavailable-restore-books')).toContainText(
       'Backup Harbor EPUB'
-    );
-    await expect(restorePage.getByTestId('unavailable-restore-books')).toContainText(
-      'specimen'
     );
     await expect(restorePage.getByTestId('unavailable-restore-books')).toContainText(
       'Backup Reading Notebook'
@@ -571,17 +521,12 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
       buffer: epubBuffer,
     });
     await importBookToLibrary(restorePage, {
-      name: 'renamed-specimen-copy.pdf',
-      mimeType: 'application/pdf',
-      buffer: pdfBuffer,
-    });
-    await importBookToLibrary(restorePage, {
       name: 'renamed-notebook-copy.txt',
       mimeType: 'text/plain',
       buffer: txtBuffer,
     });
 
-    // C) Import backup JSON -> all 3 books matched via SHA-256!
+    // C) Import backup JSON -> both books matched via SHA-256!
     await restorePage.goto('/#/settings');
     await uploadBackupFile(restorePage, exported.filename, exported.text);
     await expect(restorePage.getByTestId('restore-preview')).toBeVisible();
@@ -596,9 +541,9 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     await restorePage.getByTestId('confirm-restore-btn').click();
     const summary = restorePage.getByTestId('restore-summary');
     await expect(summary).toBeVisible({ timeout: 20_000 });
-    await expect(summary).toContainText('Matched books updated: 3');
-    await expect(summary).toContainText('Bookmarks added: 3');
-    await expect(summary).toContainText('Highlights restored: 3');
+    await expect(summary).toContainText('Matched books updated: 2');
+    await expect(summary).toContainText('Bookmarks added: 2');
+    await expect(summary).toContainText('Highlights restored: 2');
     await expect(summary).toContainText('Preferences: Restored');
 
     // Preferences applied immediately
@@ -612,9 +557,9 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
     await expect(restorePage.getByLabel(/Font Size/i)).toHaveValue('23');
 
     const restoredDb = await readDbSnapshot(restorePage);
-    expect(restoredDb.books).toHaveLength(3);
-    expect(restoredDb.bookmarks).toHaveLength(3);
-    expect(restoredDb.highlights).toHaveLength(3);
+    expect(restoredDb.books).toHaveLength(2);
+    expect(restoredDb.bookmarks).toHaveLength(2);
+    expect(restoredDb.highlights).toHaveLength(2);
 
     // D) Open each book from My Library and verify restored position, bookmark, and locally reconstructed highlight
     // 1. TXT book
@@ -628,18 +573,7 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
       restorePage.locator('p', { hasText: 'TXT Chapter Two Highlight Passage' }).locator('mark')
     ).toBeVisible();
 
-    // 2. PDF book (re-imported under renamed filename, still matched via SHA-256)
-    await restorePage.goto('/#/library');
-    await restorePage.getByText('renamed specimen copy').first().click();
-    await restorePage.getByRole('button', { name: 'Continue Reading' }).click();
-    await expect(restorePage.locator('[data-pdf-page="3"]')).toBeVisible({
-      timeout: 15_000,
-    });
-    await expect(
-      restorePage.locator('[data-pdf-page="3"] [data-highlight-id]')
-    ).toBeVisible({ timeout: 15_000 });
-
-    // 3. EPUB book
+    // 2. EPUB book (renamed filename still matched via SHA-256)
     await restorePage.goto('/#/library');
     await restorePage.getByText('Backup Harbor EPUB').first().click();
     await restorePage.getByRole('button', { name: 'Continue Reading' }).click();
@@ -811,6 +745,45 @@ test.describe('ImTheReader — Local Metadata Backup & Restore', () => {
       mismatchPage.getByTestId('matched-restore-books')
     ).toHaveCount(0);
     await mismatchCtx.close();
+
+    // 5. Legacy backup containing PDF entry safely skips PDF and still restores TXT metadata
+    const withLegacyPdf = JSON.parse(exported.text) as {
+      books: Array<Record<string, unknown>>;
+      [k: string]: unknown;
+    };
+    withLegacyPdf.books.push({
+      identity: {
+        bookId: 'legacy-pdf-id',
+        title: 'Legacy Removed PDF',
+        author: 'Former Author',
+        format: 'pdf',
+        fileSize: 4096,
+        addedAt: '2026-01-01T00:00:00.000Z',
+        sha256: 'b'.repeat(64),
+      },
+      progress: {
+        status: 'currently_reading',
+        isFavorite: false,
+        personalNotes: 'Old PDF note',
+        readingSeconds: 60,
+        percentage: 50,
+        location: { percentage: 50, page: 2 },
+      },
+      bookmarks: [],
+      highlights: [],
+    });
+    await uploadBackupFile(
+      page,
+      'legacy-with-pdf.json',
+      JSON.stringify(withLegacyPdf)
+    );
+    await expect(
+      page.getByTestId('unsupported-restore-books')
+    ).toContainText('Legacy Removed PDF');
+    await page.getByTestId('confirm-restore-btn').click();
+    await expect(page.getByTestId('restore-summary')).toContainText(
+      '1 unsupported legacy book(s) skipped safely'
+    );
 
     await ctx.close();
   });

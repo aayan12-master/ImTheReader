@@ -415,66 +415,6 @@ test.describe('Mobile Reading Experience — Swipes, Fullscreen & Typography', (
     await page.context().setOffline(false);
   });
 
-  test('PDF: Touch swipe directly over selectable .textLayer canvas turns pages cleanly and preserves fullscreen layout', async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 375, height: 667 });
-    await page.goto('/');
-    await clearStorage(page);
-    await page.reload();
-
-    await importAndOpenBook(page, {
-      name: 'mobile-pdf.pdf',
-      mimeType: 'application/pdf',
-      buffer: buildMultiPagePdf(5),
-    });
-
-    await expect(page.getByText('Page 1 of 5').first()).toBeVisible({ timeout: 15_000 });
-    await page.waitForFunction(() => {
-      const tl = document.querySelector('.textLayer span');
-      const canvas = document.querySelector('canvas');
-      return Boolean(canvas && canvas.width > 0 && tl);
-    });
-
-    // Swipe directly starting on the PDF .textLayer (previously blocked by .textLayer.selecting!)
-    await dispatchTouchSwipe(page, {
-      selector: '.textLayer',
-      startX: 300,
-      endX: 120,
-      simulatePointerCancel: true,
-    });
-    await expect(page.getByText('Page 2 of 5').first()).toBeVisible();
-
-    // Swipe right back to Page 1
-    await dispatchTouchSwipe(page, {
-      selector: '.textLayer',
-      startX: 120,
-      endX: 290,
-    });
-    await expect(page.getByText('Page 1 of 5').first()).toBeVisible();
-
-    // Toggle fullscreen repeatedly without canvas breaking or overflowing viewport
-    for (let i = 0; i < 2; i++) {
-      await page.getByRole('button', { name: 'Fullscreen mode' }).click();
-      await expect(page.locator('[data-immersive="true"]')).toBeVisible();
-      await page.waitForTimeout(150);
-      const fsOk = await page.evaluate(() => {
-        const c = document.querySelector('canvas');
-        const wrapper = document.querySelector('[data-pdf-page="1"]') as HTMLElement | null;
-        return Boolean(
-          c &&
-            c.width > 0 &&
-            wrapper &&
-            wrapper.getBoundingClientRect().width <= window.innerWidth
-        );
-      });
-      expect(fsOk).toBe(true);
-      await page.keyboard.press('t');
-      await page.getByRole('button', { name: 'Exit immersive fullscreen' }).click();
-      await expect(page.locator('[data-immersive="false"]')).toBeVisible();
-    }
-  });
-
   test('EPUB: Iframe TouchEvent swipe works with pan-y/text-size-adjust and preserves typography across fullscreen & rotation', async ({
     page,
   }) => {

@@ -1,7 +1,7 @@
 {
   "name": "ImTheReader — Personal Digital Reading Room",
   "short_name": "ImTheReader",
-  "description": "A calm, private, offline-first personal digital library and EPUB, PDF, and TXT reader.",
+  "description": "A calm, private, offline-first personal digital library and EPUB and TXT reader.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

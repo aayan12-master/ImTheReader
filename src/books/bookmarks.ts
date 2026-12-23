@@ -3,8 +3,6 @@ import type { BookFormat, BookLocation, Bookmark } from '../types';
 export const DUPLICATE_BOOKMARK_MESSAGE =
   "You've already bookmarked this reading position.";
 
-const SCROLL_RATIO_TOLERANCE = 0.005;
-
 function normalizeCfi(cfi?: string): string | undefined {
   const trimmed = cfi?.trim();
   return trimmed ? trimmed : undefined;
@@ -54,19 +52,6 @@ export function areSameCanonicalPositions(
       return a.page === b.page;
     }
     return false;
-  }
-
-  if (format === 'pdf' || a.page !== undefined || b.page !== undefined) {
-    if (a.page === undefined || b.page === undefined) return false;
-    if (a.page !== b.page) return false;
-
-    if (a.scrollRatio !== undefined && b.scrollRatio !== undefined) {
-      return Math.abs(a.scrollRatio - b.scrollRatio) < SCROLL_RATIO_TOLERANCE;
-    }
-    if (a.scrollRatio !== undefined || b.scrollRatio !== undefined) {
-      return false;
-    }
-    return true;
   }
 
   return (

@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -35,7 +36,9 @@ import {
   areReaderPropsEqual,
   createTapTracker,
   createUnifiedSwipeController,
+  extractTextNodeClientRects,
   subscribeFullscreenAndOrientationChange,
+  trimRangeEdges,
 } from '../../utils/readerGestures';
 import { usePageTurnTransition } from '../../hooks/usePageTurnTransition';
 import type { SelectionDraft } from './HighlightPopover';
@@ -46,6 +49,7 @@ export interface TxtReaderHandle {
   goToChapter: (chapterIndex: number, charOffset?: number) => void;
   navigateToTarget: (req: ReaderNavigationRequest) => void;
   clearSelection: () => void;
+  getSelectionCoords?: () => { x: number; y: number; bottom?: number } | null;
   search: (query: string) => Promise<SearchMatch[]>;
 }
 
@@ -71,6 +75,7 @@ interface TxtReaderViewProps {
     coords: { x: number; y: number }
   ) => void;
   onTapToggleChrome: (pointerType?: string) => void;
+  onSelectionCleared?: () => void;
   onScrollActivity?: (
     scrollTop: number,
     clientHeight: number,
@@ -149,6 +154,29 @@ function computeOffsetInParagraph(
   nodeOffset: number
 ): number {
   const walker = document.createTreeWalker(paraEl, NodeFilter.SHOW_TEXT);
+  if (node.nodeType !== Node.TEXT_NODE) {
+    let limit = 0;
+    const childNodes = Array.from(node.childNodes);
+    const bounded = Math.max(0, Math.min(childNodes.length, nodeOffset));
+    const stopNode = bounded < childNodes.length ? childNodes[bounded] : null;
+    let current = walker.nextNode();
+    while (current) {
+      if (stopNode && (current === stopNode || stopNode.contains(current))) {
+        return limit;
+      }
+      if (
+        !node.contains(current) &&
+        (current.compareDocumentPosition(node) &
+          Node.DOCUMENT_POSITION_PRECEDING)
+      ) {
+        return limit;
+      }
+      limit += current.textContent?.length ?? 0;
+      current = walker.nextNode();
+    }
+    return limit;
+  }
+
   let total = 0;
   let current = walker.nextNode();
   while (current) {
@@ -247,6 +275,7 @@ export const TxtReaderView = React.memo(
       onSelectText,
       onClickHighlight,
       onTapToggleChrome,
+      onSelectionCleared,
       onScrollActivity,
     },
     ref
@@ -292,7 +321,7 @@ export const TxtReaderView = React.memo(
     const [isPaginatingState, setIsPaginatingState] = useState(
       readerSettings.epubFlow === 'paginated'
     );
-    const [viewportSize, setViewportSize] = useState({ width: 720, height: 640 });
+    const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
     const [scrolledAnchor, setScrolledAnchor] = useState<{
       paraIndex: number;
       scrollRatio: number;
@@ -327,6 +356,7 @@ export const TxtReaderView = React.memo(
     const anchorCharOffsetRef = useRef<number | undefined>(
       initialJump?.charOffset ?? bookRecord.progress.charOffset
     );
+    const anchorSubParaRatioRef = useRef<number>(0);
     const paginationRevisionRef = useRef(0);
     const isPaginatingRef = useRef(readerSettings.epubFlow === 'paginated');
     const pulseTimerRef = useRef<number | undefined>(undefined);
@@ -334,6 +364,8 @@ export const TxtReaderView = React.memo(
     const isMouseDraggingRef = useRef(false);
     const lastEmittedSelKeyRef = useRef('');
     const handleSelectionEndRef = useRef<() => void>(() => undefined);
+    const onSelectionClearedRef = useRef(onSelectionCleared);
+    onSelectionClearedRef.current = onSelectionCleared;
 
     const chapter = parsed.chapters[chapterIndex] ?? parsed.chapters[0];
     const paragraphMetas = useMemo(
@@ -436,6 +468,22 @@ export const TxtReaderView = React.memo(
       startNavigation(initialJump);
     }, [initialJump, startNavigation]);
 
+    // Measure container dimensions synchronously before first paint so pagination
+    // never runs on a stale fallback viewport size or writes transient progress.
+    useLayoutEffect(() => {
+      const el = viewportRef.current;
+      if (!el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setViewportSize((prev) =>
+          Math.abs(prev.width - w) <= 2 && Math.abs(prev.height - h) <= 2
+            ? prev
+            : { width: w, height: h }
+        );
+      }
+    }, [readerSettings.epubFlow]);
+
     // Observe viewport container size
     useEffect(() => {
       const el = viewportRef.current;
@@ -465,9 +513,17 @@ export const TxtReaderView = React.memo(
           const paraEls = contentRef.current?.querySelectorAll<HTMLElement>('[data-para-index]');
           if (paraEls) {
             for (const pEl of paraEls) {
-              if (pEl.getBoundingClientRect().bottom > viewportRect.top + 4) {
+              const pRect = pEl.getBoundingClientRect();
+              if (pRect.bottom > viewportRect.top + 4) {
                 const idx = Number(pEl.dataset.paraIndex ?? '0');
-                if (idx >= 0) anchorParaRef.current = idx;
+                if (idx >= 0) {
+                  anchorParaRef.current = idx;
+                  const clippedTop = Math.max(0, viewportRect.top - pRect.top);
+                  anchorSubParaRatioRef.current =
+                    pRect.height > 0
+                      ? Math.min(0.95, Math.max(0, clippedTop / pRect.height))
+                      : 0;
+                }
                 break;
               }
             }
@@ -477,7 +533,6 @@ export const TxtReaderView = React.memo(
         setViewportSize({ width: w, height: h });
       };
 
-      setViewportSize({ width: el.clientWidth, height: el.clientHeight });
       const unsubFs = subscribeFullscreenAndOrientationChange(() => {
         window.clearTimeout(delayedTimer);
         delayedTimer = window.setTimeout(() => {
@@ -542,10 +597,23 @@ export const TxtReaderView = React.memo(
             anchorParaRef.current = targetIdx;
             requestAnimationFrame(() => {
               if (rev !== paginationRevisionRef.current) return;
-              const el = contentRef.current?.querySelector(
+              const el = contentRef.current?.querySelector<HTMLElement>(
                 `[data-para-index="${targetIdx}"]`
               );
-              el?.scrollIntoView({ block: 'start' });
+              const vp = viewportRef.current;
+              if (el && vp) {
+                const subRatio = anchorSubParaRatioRef.current;
+                anchorSubParaRatioRef.current = 0;
+                el.scrollIntoView({ block: 'start' });
+                if (subRatio > 0.01) {
+                  const subPx = Math.round(
+                    el.getBoundingClientRect().height * subRatio
+                  );
+                  if (subPx > 0) {
+                    vp.scrollTop += subPx;
+                  }
+                }
+              }
             });
           } else if (initialRatio !== undefined && initialRatio > 0.01) {
             requestAnimationFrame(() => {
@@ -559,6 +627,10 @@ export const TxtReaderView = React.memo(
             });
           }
         }
+        return;
+      }
+
+      if (viewportSize.width <= 0 || viewportSize.height <= 0) {
         return;
       }
 
@@ -965,7 +1037,19 @@ export const TxtReaderView = React.memo(
           0,
           viewport.scrollHeight - viewport.clientHeight
         );
-        if (maxScroll > 2 && targetRect.height > 0) {
+        if (
+          readerSettings.epubFlow === 'scrolled' &&
+          req.kind === 'toc' &&
+          req.charOffset === undefined &&
+          req.paragraphIndex === undefined
+        ) {
+          if (viewport.scrollTop > 2) {
+            viewport.scrollTo({
+              top: 0,
+              behavior: reducedMotion ? 'auto' : 'smooth',
+            });
+          }
+        } else if (maxScroll > 2 && targetRect.height > 0) {
           const desiredY =
             vpRect.top +
             Math.min(vpRect.height * 0.36, Math.max(48, vpRect.height * 0.32));
@@ -985,16 +1069,16 @@ export const TxtReaderView = React.memo(
           }
         }
 
-        if (req.kind === 'bookmark' || req.kind === 'highlight' || req.kind === 'search') {
+        // Only actual saved highlights trigger the temporary pulse animation;
+        // bookmark & search navigation scroll cleanly to the location without highlighting text.
+        if (req.kind === 'highlight') {
           window.requestAnimationFrame(() => {
             if (navRev !== navRevisionRef.current) return;
             const curContent = contentRef.current;
             if (!curContent) return;
             const cRect = curContent.getBoundingClientRect();
             const rectsForPulse = targetRange
-              ? Array.from(targetRange.getClientRects()).filter(
-                  (r) => r.width > 1 && r.height > 1
-                )
+              ? extractTextNodeClientRects(curContent, targetRange, document)
               : [];
             const fallbackRects =
               rectsForPulse.length > 0
@@ -1065,10 +1149,6 @@ export const TxtReaderView = React.memo(
       const activeMeta = paragraphMetas[activeParaIndex] ?? paragraphMetas[0];
       const sliceOffset = isScrolled ? 0 : firstSlice?.textStart ?? 0;
       const charOffset = (activeMeta?.charStart ?? 0) + sliceOffset;
-      if (!isScrolled && firstSlice) {
-        anchorParaRef.current = activeParaIndex;
-        anchorCharOffsetRef.current = charOffset;
-      }
       const pct = computePercentage(
         chapterIndex,
         pageIndex,
@@ -1230,6 +1310,34 @@ export const TxtReaderView = React.memo(
           startNavigation(req);
         },
         clearSelection,
+        getSelectionCoords: () => {
+          const content = contentRef.current;
+          const sel = window.getSelection();
+          if (!content || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+            return null;
+          }
+          const rawRange = sel.getRangeAt(0);
+          if (!content.contains(rawRange.commonAncestorContainer)) return null;
+          const range = trimRangeEdges(rawRange, document);
+          const rects = extractTextNodeClientRects(content, range, document);
+          const firstRect = rects[0] ?? range.getBoundingClientRect();
+          if (!firstRect || (firstRect.width <= 0 && firstRect.height <= 0)) {
+            return null;
+          }
+          const minTop =
+            rects.length > 0
+              ? Math.min(...rects.map((r) => r.top))
+              : firstRect.top;
+          const maxBottom =
+            rects.length > 0
+              ? Math.max(...rects.map((r) => r.bottom))
+              : firstRect.bottom;
+          return {
+            x: firstRect.left + firstRect.width / 2,
+            y: minTop,
+            bottom: maxBottom,
+          };
+        },
         search: async (query: string) =>
           searchTxtChapters(parsed.chapters, query),
       }),
@@ -1244,10 +1352,12 @@ export const TxtReaderView = React.memo(
         return;
       }
       const quote = sel.toString().replace(/\s+/g, ' ').trim();
-      if (quote.length < 2) return;
+      if (!quote) return;
 
-      const range = sel.getRangeAt(0);
-      if (!contentRef.current?.contains(range.commonAncestorContainer)) return;
+      const rawRange = sel.getRangeAt(0);
+      if (!contentRef.current?.contains(rawRange.commonAncestorContainer)) return;
+
+      const range = trimRangeEdges(rawRange, document);
 
       const startParaEl = (
         range.startContainer instanceof Element
@@ -1287,12 +1397,26 @@ export const TxtReaderView = React.memo(
       if (lastEmittedSelKeyRef.current === selKey) return;
       lastEmittedSelKeyRef.current = selKey;
 
-      const rect = range.getBoundingClientRect();
+      const rects = extractTextNodeClientRects(
+        contentRef.current,
+        range,
+        document
+      );
+      const firstRect = rects[0] ?? range.getBoundingClientRect();
+      const minTop =
+        rects.length > 0
+          ? Math.min(...rects.map((r) => r.top))
+          : firstRect.top;
+      const maxBottom =
+        rects.length > 0
+          ? Math.max(...rects.map((r) => r.bottom))
+          : firstRect.bottom;
       onSelectText({
         draft: {
           quote,
-          x: rect.left + rect.width / 2,
-          y: rect.top,
+          x: firstRect.left + firstRect.width / 2,
+          y: minTop,
+          bottom: maxBottom,
         },
         chapterIndex,
         startOffset,
@@ -1310,14 +1434,23 @@ export const TxtReaderView = React.memo(
     };
     handleSelectionEndRef.current = handleSelectionEnd;
 
-    // Detect touch long-press and handle-drag selection changes cleanly
+    // Detect touch long-press, keyboard, and handle-drag selection changes promptly
     useEffect(() => {
       let timer = 0;
+      let rafId = 0;
       const onSelectionChange = () => {
         window.clearTimeout(timer);
         const sel = window.getSelection();
-        if (!sel || sel.isCollapsed) {
+        if (!sel || sel.isCollapsed || sel.toString().trim().length === 0) {
+          const hadEmitted = lastEmittedSelKeyRef.current !== '';
           lastEmittedSelKeyRef.current = '';
+          const active = document.activeElement as HTMLElement | null;
+          const toolbarFocused = Boolean(
+            active?.closest?.('[data-highlight-popover="true"]')
+          );
+          if (hadEmitted && !isMouseDraggingRef.current && !toolbarFocused) {
+            onSelectionClearedRef.current?.();
+          }
           return;
         }
         if (isMouseDraggingRef.current) return;
@@ -1340,19 +1473,37 @@ export const TxtReaderView = React.memo(
           if (!isMouseDraggingRef.current) {
             handleSelectionEndRef.current();
           }
-        }, 220);
+        }, 24);
       };
       const onGlobalPointerUp = () => {
+        const wasDragging = isMouseDraggingRef.current;
+        isMouseDraggingRef.current = false;
+        if (wasDragging) {
+          window.clearTimeout(timer);
+          window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(() => {
+            handleSelectionEndRef.current();
+          });
+        }
+      };
+      const resetDragFlag = () => {
         isMouseDraggingRef.current = false;
       };
       document.addEventListener('selectionchange', onSelectionChange);
       window.addEventListener('pointerup', onGlobalPointerUp);
+      window.addEventListener('mouseup', onGlobalPointerUp);
       window.addEventListener('pointercancel', onGlobalPointerUp);
+      window.addEventListener('contextmenu', resetDragFlag, true);
+      window.addEventListener('blur', resetDragFlag);
       return () => {
         window.clearTimeout(timer);
+        window.cancelAnimationFrame(rafId);
         document.removeEventListener('selectionchange', onSelectionChange);
         window.removeEventListener('pointerup', onGlobalPointerUp);
+        window.removeEventListener('mouseup', onGlobalPointerUp);
         window.removeEventListener('pointercancel', onGlobalPointerUp);
+        window.removeEventListener('contextmenu', resetDragFlag, true);
+        window.removeEventListener('blur', resetDragFlag);
       };
     }, []);
 
@@ -1400,11 +1551,17 @@ export const TxtReaderView = React.memo(
                 color: tokens.primaryText,
                 borderTop: `1.5px dashed ${outerSwatch.border}`,
                 borderBottom: `2px solid ${primarySwatch.border}`,
+                boxDecorationBreak: 'clone',
+                WebkitBoxDecorationBreak: 'clone',
+                borderRadius: '2px',
               }
             : {
                 backgroundColor: primarySwatch.bg,
                 color: tokens.primaryText,
                 borderBottom: `2px solid ${primarySwatch.border}`,
+                boxDecorationBreak: 'clone',
+                WebkitBoxDecorationBreak: 'clone',
+                borderRadius: '2px',
               };
 
         return (
@@ -1426,7 +1583,7 @@ export const TxtReaderView = React.memo(
                 : primaryHl.note || 'Click to edit highlight'
             }
             style={bgStyle}
-            className="cursor-pointer rounded-[2px] px-0.5 py-[1px]"
+            className="cursor-pointer"
           >
             {meta.text.slice(segStart, segEnd)}
           </mark>
@@ -1461,7 +1618,7 @@ export const TxtReaderView = React.memo(
                 e.pointerType,
                 sel
               );
-              if (e.pointerType !== 'touch') {
+              if (e.pointerType !== 'touch' && e.button === 0) {
                 isMouseDraggingRef.current = true;
               }
               swipeCtrlRef.current.onPointerDown(e);
@@ -1477,6 +1634,9 @@ export const TxtReaderView = React.memo(
             onTouchEnd={(e) => {
               swipeCtrlRef.current.onTouchEnd(e);
               handleSelectionEnd();
+              window.requestAnimationFrame(() => {
+                handleSelectionEndRef.current();
+              });
             }}
             onTouchCancel={() => swipeCtrlRef.current.onTouchCancel()}
             onClick={(e) => {
@@ -1631,12 +1791,16 @@ export const TxtReaderView = React.memo(
                   e.stopPropagation();
                   goPrev();
                 }}
-                style={{ borderColor: tokens.borderColor }}
-                className="rounded-xl border px-3 sm:px-4 py-2 min-h-[42px] sm:min-h-0 font-medium disabled:opacity-35"
+                style={{
+                  borderColor: tokens.borderColor,
+                  backgroundColor: tokens.surfaceElevated,
+                  color: tokens.primaryText,
+                }}
+                className="rounded-xl border px-3.5 sm:px-4 py-2 min-h-[44px] font-medium hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 Previous Chapter
               </button>
-              <span style={{ color: tokens.secondaryText }}>
+              <span style={{ color: tokens.secondaryText }} className="font-medium">
                 Section {chapterIndex + 1} of {parsed.chapters.length}
               </span>
               <button
@@ -1646,8 +1810,12 @@ export const TxtReaderView = React.memo(
                   e.stopPropagation();
                   goNext();
                 }}
-                style={{ borderColor: tokens.borderColor }}
-                className="rounded-xl border px-3 sm:px-4 py-2 min-h-[42px] sm:min-h-0 font-medium disabled:opacity-35"
+                style={{
+                  borderColor: tokens.borderColor,
+                  backgroundColor: tokens.surfaceElevated,
+                  color: tokens.primaryText,
+                }}
+                className="rounded-xl border px-3.5 sm:px-4 py-2 min-h-[44px] font-medium hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 Next Chapter
               </button>

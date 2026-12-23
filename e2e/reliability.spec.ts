@@ -367,106 +367,6 @@ test.describe('Production Reliability & Bug Fixes', () => {
     expect(savedBooks[0].readingSeconds).toBeLessThan(7);
   });
 
-  test('one-page PDF never marks completed immediately on open, rapid zoom clears safely, and continuous scrolling evicts offscreen canvases', async ({
-    page,
-  }) => {
-    const pageErrors: string[] = [];
-    page.on('pageerror', (e) => pageErrors.push(e.message));
-
-    await page.goto('/');
-    await clearStorage(page);
-    await page.reload();
-
-    // 1. One-page PDF opening test
-    const onePagePdf = buildMultiPagePdfBuffer(
-      [['Single Page Brochure', 'This concise one-page PDF must stay Currently Reading on open.']],
-      'One Page PDF'
-    );
-    await importSingleBook(page, {
-      name: 'one-page.pdf',
-      mimeType: 'application/pdf',
-      buffer: onePagePdf,
-    });
-
-    const books1 = await readStoreAll<IndexedBookRecord>(page, 'books');
-    const onePageId = books1[0].id;
-    await page.goto(`/#/read/${onePageId}`);
-    await expect(page.getByText('Page 1 of 1').first()).toBeVisible({ timeout: 15_000 });
-    await expect
-      .poll(async () => {
-        const list = await readStoreAll<IndexedBookRecord>(page, 'books');
-        return list.find((b) => b.id === onePageId)?.status;
-      })
-      .toBe('currently_reading');
-
-    const storedOnePage = (await readStoreAll<IndexedBookRecord>(page, 'books')).find(
-      (b) => b.id === onePageId
-    );
-    expect(storedOnePage?.progress.percentage).toBeLessThan(99);
-    expect(storedOnePage?.status).toBe('currently_reading');
-
-    // 2. Multi-page PDF: continuous mode eviction + rapid zoom cancellation safety
-    const manyPages = Array.from({ length: 12 }, (_, idx) => [
-      `Long PDF Page ${idx + 1}`,
-      `Readable body content rendered cleanly on page number ${idx + 1}.`,
-    ]);
-    const longPdf = buildMultiPagePdfBuffer(manyPages, 'Long PDF Volume');
-
-    await page.goto('/#/library');
-    await importSingleBook(page, {
-      name: 'long-volume.pdf',
-      mimeType: 'application/pdf',
-      buffer: longPdf,
-    });
-
-    const books2 = await readStoreAll<IndexedBookRecord>(page, 'books');
-    const longId = books2.find((b) => b.title === 'Long PDF Volume')!.id;
-    await page.goto(`/#/read/${longId}`);
-    await expect(page.getByText('Page 1 of 12').first()).toBeVisible({ timeout: 15_000 });
-
-    // Switch to Continuous Scroll & exercise rapid zoom clicks cleanly
-    await page.getByRole('button', { name: 'Reading theme and typography settings' }).click();
-    await page.getByRole('button', { name: 'Continuous Scroll' }).click();
-    const zoomIn = page.getByRole('button', { name: 'Zoom in' });
-    const zoomOut = page.getByRole('button', { name: 'Zoom out' });
-    await zoomIn.click();
-    await zoomIn.click();
-    await zoomOut.click();
-    await page.keyboard.press('Escape');
-
-    // Scroll to page 11 in continuous mode; verify page 1 canvas evicted to width === 0 while visible page renders > 0
-    await page.evaluate(() => {
-      const p11 = document.querySelector('[data-pdf-page="11"]');
-      p11?.scrollIntoView({ block: 'center' });
-    });
-
-    await expect
-      .poll(async () =>
-        page.evaluate(() => {
-          const p1Canvas = document.querySelector(
-            '[data-pdf-page="1"] canvas'
-          ) as HTMLCanvasElement | null;
-          const p11Canvas = document.querySelector(
-            '[data-pdf-page="11"] canvas'
-          ) as HTMLCanvasElement | null;
-          return {
-            p1Width: p1Canvas?.width ?? -1,
-            p11Width: p11Canvas?.width ?? 0,
-          };
-        })
-      )
-      .toEqual({ p1Width: 0, p11Width: expect.any(Number) });
-
-    const p11Rendered = await page.evaluate(() => {
-      const c = document.querySelector(
-        '[data-pdf-page="11"] canvas'
-      ) as HTMLCanvasElement | null;
-      return c?.width ?? 0;
-    });
-    expect(p11Rendered).toBeGreaterThan(0);
-    expect(pageErrors).toEqual([]);
-  });
-
   test('TXT handles scrolled single-chapter progress, oversized paragraph slicing, and visible overlapping highlights', async ({
     page,
   }) => {
@@ -498,9 +398,13 @@ test.describe('Production Reliability & Bug Fixes', () => {
     const txtId = books[0].id;
     await page.setViewportSize({ width: 800, height: 520 });
     await page.goto(`/#/read/${txtId}`);
+    await page.mouse.move(100, 100);
+    await page.mouse.move(160, 140);
 
     // Paginated mode must slice the giant paragraph across >= 2 pages after font measurement completes
-    await expect(page.getByText(/1\/[2-9]\d*/).first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-reader-toolbar="bottom"]')).toContainText(/1\/(?:[2-9]\d*|\d{2,})/, {
+      timeout: 15_000,
+    });
     const footerLabel = await page.locator('footer').textContent();
     const match = footerLabel?.match(/1\/(\d+)/);
     const totalPages = match ? Number(match[1]) : 1;

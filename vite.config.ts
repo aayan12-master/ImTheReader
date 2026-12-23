@@ -48,7 +48,4 @@ function offlinePrecacheManifestPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), offlinePrecacheManifestPlugin()],
-  optimizeDeps: {
-    exclude: ['pdfjs-dist'],
-  },
 });

@@ -32,7 +32,7 @@
   --site-sidebar: #F2E7DB;
   --site-ink: #090908;
   --site-charcoal: #57504A;
-  --site-muted: #7C736A;
+  --site-muted: #6B6259;
   --site-terracotta: #C4867B;
   --site-terracotta-strong: #AD675B;
   --site-periwinkle: #9591DA;
@@ -52,7 +52,7 @@
   --site-sidebar: #161413;
   --site-ink: #F2EAE0;
   --site-charcoal: #B3A89D;
-  --site-muted: #887E74;
+  --site-muted: #978D82;
   --site-terracotta: #C4867B;
   --site-terracotta-strong: #D69B90;
   --site-periwinkle: #9591DA;
@@ -111,6 +111,21 @@
   [data-high-contrast-focus='true'] :focus-visible {
     outline: 3px solid var(--site-orange);
     outline-offset: 3px;
+  }
+
+  .reader-shell :focus-visible {
+    outline: 2px solid var(--reader-focus-ring, var(--site-terracotta-strong));
+    outline-offset: 2px;
+  }
+
+  [data-high-contrast-focus='true'] .reader-shell :focus-visible {
+    outline: 3px solid var(--reader-focus-ring, var(--site-orange));
+    outline-offset: 3px;
+  }
+
+  .reader-shell ::selection {
+    background-color: var(--reader-sel-bg, rgba(196, 134, 123, 0.28));
+    color: var(--reader-sel-text, inherit);
   }
 }
 
@@ -323,70 +338,6 @@
 .calm-scroll::-webkit-scrollbar-thumb {
   background-color: var(--site-border-strong);
   border-radius: 999px;
-}
-
-/* PDF.js v5 TextLayer alignment */
-.textLayer {
-  color-scheme: only light;
-  position: absolute;
-  text-align: initial;
-  inset: 0;
-  overflow: clip;
-  opacity: 1;
-  line-height: 1;
-  -webkit-text-size-adjust: none;
-  text-size-adjust: none;
-  forced-color-adjust: none;
-  transform-origin: 0 0;
-  z-index: 2;
-  --min-font-size: 1;
-  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
-  --min-font-size-inv: calc(1 / var(--min-font-size));
-}
-
-.textLayer :is(span, br) {
-  color: transparent;
-  position: absolute;
-  white-space: pre;
-  cursor: text;
-  transform-origin: 0% 0%;
-}
-
-.textLayer > :not(.markedContent),
-.textLayer .markedContent span:not(.markedContent) {
-  z-index: 1;
-  --font-height: 0;
-  font-size: calc(var(--text-scale-factor) * var(--font-height));
-  --scale-x: 1;
-  --rotate: 0deg;
-  transform: rotate(var(--rotate)) scaleX(var(--scale-x))
-    scale(var(--min-font-size-inv));
-}
-
-.textLayer .markedContent {
-  display: contents;
-}
-
-.textLayer ::selection {
-  background: rgba(196, 134, 123, 0.38);
-}
-
-.textLayer br::selection {
-  background: transparent;
-}
-
-.textLayer .endOfContent {
-  display: block;
-  position: absolute;
-  inset: 100% 0 0;
-  z-index: 0;
-  cursor: default;
-  pointer-events: none;
-  user-select: none;
-}
-
-.textLayer.selecting .endOfContent {
-  top: 0;
 }
 
 /* Motion restraint */

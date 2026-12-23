@@ -9,11 +9,9 @@ import { generateEditorialCoverDataUrl } from './coverArt';
 import {
   cleanDescriptionText,
   extractEpubDescription,
-  extractPdfDescription,
 } from './description';
 import { detectFormat } from './formats';
 import { computeSha256Hex } from './fingerprint';
-import { ensurePdfWorker } from './pdfWorker';
 import { parseTxtBook } from './txtParser';
 
 export { detectFormat };
@@ -32,7 +30,7 @@ const MAX_FILE_BYTES = 150 * 1024 * 1024; // 150 MB
 
 function cleanFileTitle(fileName: string): string {
   return fileName
-    .replace(/\.(epub|pdf|txt)$/i, '')
+    .replace(/\.(epub|txt)$/i, '')
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -111,82 +109,6 @@ async function extractEpubDetails(
   }
 }
 
-async function extractPdfDetails(
-  buffer: ArrayBuffer,
-  fallbackTitle: string
-): Promise<{
-  title: string;
-  author: string;
-  description: string;
-  pageCount: number;
-  coverDataUrl?: string;
-}> {
-  const pdfjs = await ensurePdfWorker();
-  // Caller passes a dedicated sliced ArrayBuffer for pdf.js worker ownership
-  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
-  const pdfDoc = await loadingTask.promise;
-
-  try {
-    const metaResult = await pdfDoc.getMetadata().catch(() => null);
-    const info = (metaResult?.info ?? {}) as Record<string, unknown>;
-    const rawTitle =
-      typeof info.Title === 'string' && info.Title.trim()
-        ? info.Title.trim()
-        : fallbackTitle;
-    const rawAuthor =
-      typeof info.Author === 'string' && info.Author.trim()
-        ? info.Author.trim()
-        : 'Unknown Author';
-    const rawSubject =
-      typeof info.Subject === 'string' && info.Subject.trim()
-        ? info.Subject.trim()
-        : undefined;
-    const xmpDesc = metaResult?.metadata?.get?.('dc:description');
-    const metadataDescription =
-      typeof xmpDesc === 'string' && xmpDesc.trim() ? xmpDesc.trim() : undefined;
-
-    const description = await extractPdfDescription({
-      pdfDoc,
-      title: rawTitle,
-      author: rawAuthor,
-      metadataSubject: rawSubject,
-      metadataDescription,
-    });
-
-    let coverDataUrl: string | undefined;
-    try {
-      const page = await pdfDoc.getPage(1);
-      const baseVp = page.getViewport({ scale: 1 });
-      const scale = Math.min(1.5, 420 / Math.max(1, baseVp.width));
-      const viewport = page.getViewport({ scale });
-
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(viewport.width);
-      canvas.height = Math.round(viewport.height);
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvas, viewport }).promise;
-        coverDataUrl = canvas.toDataURL('image/jpeg', 0.84);
-      }
-      page.cleanup();
-    } catch {
-      coverDataUrl = undefined;
-    }
-
-    return {
-      title: rawTitle,
-      author: rawAuthor,
-      description,
-      pageCount: pdfDoc.numPages,
-      coverDataUrl,
-    };
-  } finally {
-    await pdfDoc.destroy().catch(() => undefined);
-  }
-}
-
 async function findMatchingExistingBookByHash(params: {
   sha256: string;
   fileSize: number;
@@ -238,7 +160,7 @@ export async function importBookFile(
   const format = detectFormat(file.name);
   if (!format) {
     throw new Error(
-      `"${file.name}" is not a supported format. Please select an .epub, .pdf, or .txt file.`
+      `"${file.name}" is not a supported format. Please select an .epub or .txt file.`
     );
   }
 
@@ -308,15 +230,6 @@ export async function importBookFile(
     publisher = details.publisher;
     chapterCount = details.chapterCount;
     estimatedMinutes = Math.max(15, chapterCount * 14);
-    coverDataUrl = details.coverDataUrl;
-  } else if (format === 'pdf') {
-    mimeType = 'application/pdf';
-    const details = await extractPdfDetails(buffer.slice(0), fallbackTitle);
-    title = details.title;
-    author = details.author;
-    description = details.description;
-    pageCount = details.pageCount;
-    estimatedMinutes = Math.max(5, details.pageCount * 2);
     coverDataUrl = details.coverDataUrl;
   } else {
     mimeType = 'text/plain;charset=utf-8';

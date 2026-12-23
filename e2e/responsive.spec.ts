@@ -239,7 +239,6 @@ test.describe('ImTheReader — Complete Mobile-First Responsive & Touch QA', () 
     const page = await ctx.newPage();
 
     const epubBuf = await buildSampleEpubBuffer();
-    const pdfBuf = buildSamplePdfBuffer();
     const txtBuf = buildSampleTxtBuffer();
 
     await page.goto('/#/');
@@ -247,11 +246,6 @@ test.describe('ImTheReader — Complete Mobile-First Responsive & Touch QA', () 
       name: 'responsive-handbook.txt',
       mimeType: 'text/plain',
       buffer: txtBuf,
-    });
-    await importViaUi(page, {
-      name: 'responsive-specimen.pdf',
-      mimeType: 'application/pdf',
-      buffer: pdfBuf,
     });
     await importViaUi(page, {
       name: 'responsive-harbor.epub',
@@ -360,7 +354,7 @@ test.describe('ImTheReader — Complete Mobile-First Responsive & Touch QA', () 
       }
     }
 
-    // 6. Test Readers (TXT, PDF, EPUB) + Reader Panel across primary mobile + landscape viewports
+    // 6. Test Readers (TXT, EPUB) + Reader Panel across primary mobile + landscape viewports
     const readerViewports = [
       { name: 'legacy-320x568', width: 320, height: 568 },
       { name: 'small-android-360x640', width: 360, height: 640 },
@@ -383,7 +377,6 @@ test.describe('ImTheReader — Complete Mobile-First Responsive & Touch QA', () 
       });
     });
     const txtId = snap.find((b) => b.format === 'txt')!.id;
-    const pdfId = snap.find((b) => b.format === 'pdf')!.id;
     const epubId = snap.find((b) => b.format === 'epub')!.id;
 
     // TXT Reader + Reader Panel across viewports
@@ -424,26 +417,6 @@ test.describe('ImTheReader — Complete Mobile-First Responsive & Touch QA', () 
       }
       await panel.getByRole('button', { name: 'Close reader panel' }).click();
       await expect(panel).toBeHidden();
-    }
-
-    // PDF Reader proportions & zero cropping at 320px, 375px, 360x800, 667x375
-    await page.setViewportSize({ width: 360, height: 800 });
-    await page.goto(`/#/read/${pdfId}`);
-    await expect(page.locator('[data-pdf-page="1"] canvas')).toBeVisible({ timeout: 15_000 });
-    for (const vp of [
-      { name: 'legacy-320x568', width: 320, height: 568 },
-      { name: 'iphone6-375x667', width: 375, height: 667 },
-      { name: 'galaxy-a05-360x800', width: 360, height: 800 },
-      { name: 'mobile-landscape-667x375', width: 667, height: 375 },
-    ]) {
-      await page.setViewportSize({ width: vp.width, height: vp.height });
-      await page.waitForTimeout(150);
-      await assertNoLayoutOverflowOrClippedControls(page, `${vp.name} PDF Reader`);
-      const pdfBox = await page.locator('[data-pdf-page="1"]').boundingBox();
-      expect(pdfBox).not.toBeNull();
-      expect(pdfBox!.width).toBeLessThanOrEqual(vp.width);
-      // Preserve portrait Letter/A4 aspect ratio (> 1.15)
-      expect(pdfBox!.height / pdfBox!.width).toBeGreaterThan(1.15);
     }
 
     // EPUB Reader across mobile & rotated viewports + offline interactions

@@ -190,7 +190,12 @@ export const SettingsPage: React.FC = () => {
       );
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Failed to apply backup restore.';
+        (err instanceof DOMException && err.name === 'QuotaExceededError') ||
+        (err instanceof Error && /quota/i.test(err.name + err.message))
+          ? 'Local browser storage quota exceeded while restoring backup. Free space before trying again.'
+          : err instanceof Error
+          ? err.message
+          : 'Failed to apply backup restore.';
       setBackupError(msg);
       showNotice(msg, 'error');
     } finally {
@@ -822,8 +827,13 @@ export const SettingsPage: React.FC = () => {
                 <p className="text-xs text-[var(--site-muted)] mt-0.5">
                   Backup created{' '}
                   {new Date(restoreAnalysis.backup.createdAt).toLocaleString()} ·{' '}
-                  {restoreAnalysis.matched.length} matched ·{' '}
-                  {restoreAnalysis.unavailable.length} unavailable locally
+                  {restoreAnalysis.backup.books.length +
+                    restoreAnalysis.unsupportedEntries.length}{' '}
+                  book(s) in backup · {restoreAnalysis.matched.length} matched ·{' '}
+                  {restoreAnalysis.unavailable.length} unavailable
+                  {restoreAnalysis.unsupportedEntries.length > 0
+                    ? ` · ${restoreAnalysis.unsupportedEntries.length} unsupported skipped`
+                    : ''}
                 </p>
               </div>
               <span className="inline-flex items-center gap-1 rounded-full bg-[var(--site-surface)] px-2.5 py-1 text-[11px] font-medium border border-[var(--site-border)]">
@@ -873,6 +883,8 @@ export const SettingsPage: React.FC = () => {
                         {match.duplicateHighlightsCount > 0
                           ? ` (${match.duplicateHighlightsCount} already saved)`
                           : ''}{' '}
+                        · Personal notes:{' '}
+                        {match.addsPersonalNotes ? 'Will merge' : 'No new notes'}{' '}
                         · Sessions to merge: {match.sessionsToMerge.length}
                       </p>
 
@@ -952,9 +964,38 @@ export const SettingsPage: React.FC = () => {
                       </span>
                     </p>
                     <p className="text-[11px] text-[var(--site-muted)]">
-                      {item.sameTitleMismatch
+                      {item.ambiguousLegacyMatch
+                        ? 'Multiple books with this title exist locally and the backup lacks a SHA-256 fingerprint, so this entry was skipped to avoid mis-matching.'
+                        : item.sameTitleMismatch
                         ? 'A book with this title exists in My Library, but its SHA-256 file fingerprint does not match. Import the exact original ebook file to restore its reading state.'
                         : 'Original ebook file is not in My Library. Import the original ebook locally first before its reading position, bookmarks, and highlights can be restored.'}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {restoreAnalysis.unsupportedEntries.length > 0 && (
+              <div
+                className="space-y-2"
+                data-testid="unsupported-restore-books"
+              >
+                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--site-muted)]">
+                  Unsupported Legacy Entries ({restoreAnalysis.unsupportedEntries.length} skipped)
+                </p>
+                {restoreAnalysis.unsupportedEntries.map((item, idx) => (
+                  <div
+                    key={`${item.format}-${item.title}-${idx}`}
+                    className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs space-y-1"
+                  >
+                    <p className="font-semibold">
+                      {item.title}{' '}
+                      <span className="font-normal text-[var(--site-muted)]">
+                        ({item.format.toUpperCase()})
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-[var(--site-muted)]">
+                      {item.reason}
                     </p>
                   </div>
                 ))}
@@ -1016,6 +1057,7 @@ export const SettingsPage: React.FC = () => {
               Matched books updated: {restoreSummary.restoredBooksCount} ·
               Bookmarks added: {restoreSummary.restoredBookmarksCount} ·
               Highlights restored: {restoreSummary.restoredHighlightsCount} ·
+              Notes restored: {restoreSummary.restoredNotesCount} ·
               Reading sessions merged: {restoreSummary.restoredSessionsCount}
             </p>
             <p className="text-[11px] text-[var(--site-muted)]">
@@ -1029,6 +1071,9 @@ export const SettingsPage: React.FC = () => {
                 : ''}
               {restoreSummary.unavailableBooks.length > 0
                 ? ` · ${restoreSummary.unavailableBooks.length} unavailable book(s) skipped safely`
+                : ''}
+              {restoreSummary.unsupportedEntries.length > 0
+                ? ` · ${restoreSummary.unsupportedEntries.length} unsupported legacy book(s) skipped safely`
                 : ''}
             </p>
           </div>

@@ -122,79 +122,6 @@ async function buildSampleEpubBuffer(): Promise<BinaryPayload['buffer']> {
 
 /**
  * Builds a minimal valid 3-page PDF 1.4 binary with selectable Helvetica text on each page.
- */
-function buildSamplePdfBuffer(): BinaryPayload['buffer'] {
-  const Buf = getNodeBuffer();
-  const escapePdfStr = (s: string) =>
-    s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
-
-  const pagesText = [
-    [
-      'PDF Page One Opening Paragraph',
-      'First page context line before any target passage.',
-      'First page closing summary line.',
-    ],
-    [
-      'PDF Page Two Preceding Paragraph',
-      'PDF Page Two Distinct Passage: botanical ink dries evenly on warm cotton rag paper.',
-      'PDF Page Two Following Context Paragraph.',
-    ],
-    [
-      'PDF Page Three Preceding Paragraph',
-      'PDF Page Three Highlight Anchor: archival bindings preserve margin notes across decades.',
-      'PDF Page Three Concluding Paragraph.',
-    ],
-  ];
-
-  const objects: string[] = [];
-  objects.push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
-  const pageKids: string[] = [];
-  const pageObjs: string[] = [];
-  let nextObjId = 4;
-
-  for (let i = 0; i < pagesText.length; i++) {
-    const pageId = nextObjId++;
-    const contentId = nextObjId++;
-    pageKids.push(`${pageId} 0 R`);
-
-    const lines = pagesText[i]
-      .map((line, lineIdx) => {
-        const y = 700 - lineIdx * 110;
-        return `BT /F1 14 Tf 72 ${y} Td (${escapePdfStr(line)}) Tj ET`;
-      })
-      .join('\n');
-
-    pageObjs.push(
-      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`
-    );
-    pageObjs.push(
-      `${contentId} 0 obj\n<< /Length ${Buf.byteLength(lines, 'utf8')} >>\nstream\n${lines}\nendstream\nendobj\n`
-    );
-  }
-
-  objects.push(
-    `2 0 obj\n<< /Type /Pages /Kids [${pageKids.join(' ')}] /Count ${pagesText.length} >>\nendobj\n`
-  );
-  objects.push(
-    `3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n`
-  );
-  objects.push(...pageObjs);
-
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [0];
-  for (const obj of objects) {
-    offsets.push(Buf.byteLength(pdf, 'utf8'));
-    pdf += obj;
-  }
-  const xrefStart = Buf.byteLength(pdf, 'utf8');
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i++) {
-    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
-  return Buf.from(pdf, 'utf8');
-}
-
 /**
  * Builds a multi-chapter plain TXT fixture with unique searchable landmark phrases.
  */
@@ -443,7 +370,7 @@ test.describe('ImTheReader — Reader Panel, Duplicate Bookmarks & Exact Navigat
     await page.getByRole('button', { name: 'Narrow' }).click();
     await page.getByRole('button', { name: 'Done' }).click();
 
-    // Jump via Notes & Highlights page -> exact Chapter 2 passage + surrounding context + pulse
+    // Jump via Book Details bookmark -> exact Chapter 1 passage + context without triggering highlight animation
     await page.getByRole('button', { name: 'Back to book details' }).click();
     await page
       .getByRole('button', { name: /Chapter 1: Afternoon Desk/i })
@@ -460,7 +387,7 @@ test.describe('ImTheReader — Reader Panel, Duplicate Bookmarks & Exact Navigat
     ).toBeVisible();
     await expect(
       page.locator('[data-imthereader-nav-pulse="true"]')
-    ).toBeVisible();
+    ).toHaveCount(0);
 
     // Jump from Notes & Highlights page to saved highlight
     await page.goto('/#/notes');
@@ -477,11 +404,23 @@ test.describe('ImTheReader — Reader Panel, Duplicate Bookmarks & Exact Navigat
     ).toHaveCount(0, { timeout: 3000 });
     await expect(targetPara.locator('mark')).toBeVisible();
 
-    // Reduced-motion mode still shows brief static indicator and cleans up cleanly
+    // Bookmark jump in Marks panel navigates without highlight pulse
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.getByRole('button', { name: 'Table of contents' }).click();
     await panel.getByRole('button', { name: 'Marks' }).click();
     await panel.locator('button', { hasText: 'Chapter 1' }).first().click();
+    await expect(
+      page.getByText(/TXT Chapter One Anchor Passage/i)
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-imthereader-nav-pulse="true"]')
+    ).toHaveCount(0);
+
+    // Highlight jump with reduced-motion still shows brief static indicator and cleans up cleanly
+    await panel.getByRole('button', { name: 'Notes' }).click();
+    await panel
+      .getByRole('button', { name: /TXT Chapter Two Highlight Passage/i })
+      .click();
     await expect(
       page.locator('[data-imthereader-nav-pulse="true"]')
     ).toBeVisible();
@@ -502,88 +441,6 @@ test.describe('ImTheReader — Reader Panel, Duplicate Bookmarks & Exact Navigat
       .click();
     await expect(targetPara).toBeVisible();
     await context.setOffline(false);
-  });
-
-  test('PDF: prevents duplicate page bookmarks and navigates to exact highlighted coordinates', async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 1366, height: 768 });
-    await importAndOpenBook(page, {
-      name: 'sample-doc.pdf',
-      mimeType: 'application/pdf',
-      buffer: buildSamplePdfBuffer(),
-    });
-
-    await expect(
-      page.locator('[data-pdf-page="1"] .textLayer span').first()
-    ).toBeVisible({ timeout: 15_000 });
-
-    const bookmarkBtn = page.getByRole('button', {
-      name: 'Bookmark current location',
-    });
-    await bookmarkBtn.click();
-    await expect(page.locator('[data-bookmark-toast]')).toHaveText(
-      /Bookmark saved/
-    );
-    await bookmarkBtn.click();
-    await expect(page.locator('[data-bookmark-toast]')).toHaveText(
-      DUPLICATE_TOAST_TEXT
-    );
-    expect(await countBookmarksInIndexedDb(page, 'sample doc')).toBe(1);
-
-    await page.getByRole('button', { name: 'Next page' }).first().click();
-    await page.getByRole('button', { name: 'Next page' }).first().click();
-    await expect(
-      page.locator('[data-pdf-page="3"] .textLayer span').first()
-    ).toBeVisible({ timeout: 15_000 });
-
-    const p3TargetSpan = page
-      .locator('[data-pdf-page="3"] .textLayer span')
-      .filter({ hasText: 'PDF Page Three Highlight Anchor' })
-      .first();
-    await expect(p3TargetSpan).toBeVisible();
-    await p3TargetSpan.evaluate((el) => {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const sel = window.getSelection()!;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      el.closest('[data-pdf-page]')!.dispatchEvent(
-        new MouseEvent('mouseup', { bubbles: true })
-      );
-    });
-
-    const hlPopover = page.locator('[data-highlight-popover="true"]');
-    await expect(hlPopover).toBeVisible();
-    await hlPopover.getByRole('button', { name: 'Save Highlight' }).click();
-    await expect(
-      page.locator('[data-pdf-page="3"] [data-highlight-id]')
-    ).toBeVisible();
-
-    await bookmarkBtn.click();
-    expect(await countBookmarksInIndexedDb(page, 'sample doc')).toBe(2);
-
-    // Navigate back to Page 1 via Marks panel, then to Page 3 highlight via Notes panel
-    await page.getByRole('button', { name: 'Table of contents' }).click();
-    const panel = page.locator('[data-reader-panel]');
-    await panel.getByRole('button', { name: 'Marks' }).click();
-    await panel.getByRole('button', { name: /Page 1 of 3/i }).click();
-    await expect(page.locator('[data-pdf-page="1"]')).toBeVisible();
-
-    await panel.getByRole('button', { name: 'Notes' }).click();
-    await panel
-      .getByRole('button', { name: /PDF Page Three Highlight Anchor/i })
-      .click();
-    await expect(page.locator('[data-pdf-page="3"]')).toBeVisible();
-    await expect(
-      page.locator('[data-pdf-page="3"] [data-highlight-id]')
-    ).toBeVisible();
-    await expect(
-      page.locator('[data-imthereader-nav-pulse="true"]')
-    ).toBeVisible();
-    await expect(
-      page.locator('[data-imthereader-nav-pulse="true"]')
-    ).toHaveCount(0, { timeout: 3000 });
   });
 
   test('EPUB: prevents duplicate CFI bookmarks and restores exact passage + highlight with pulse', async ({

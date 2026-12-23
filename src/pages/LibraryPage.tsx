@@ -200,7 +200,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
             Welcome to an open shelf
           </h2>
           <p className="mt-2 text-sm text-[var(--site-charcoal)] max-w-md mx-auto leading-relaxed">
-            Drag and drop any <strong>.epub</strong>, <strong>.pdf</strong>, or{' '}
+            Drag and drop any <strong>.epub</strong> or{' '}
             <strong>.txt</strong> book directly onto this space, or choose
             files stored on your device.
           </p>
@@ -283,12 +283,6 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
                     className="bg-[var(--site-surface)] text-[var(--site-ink)]"
                   >
                     EPUB
-                  </option>
-                  <option
-                    value="pdf"
-                    className="bg-[var(--site-surface)] text-[var(--site-ink)]"
-                  >
-                    PDF
                   </option>
                   <option
                     value="txt"

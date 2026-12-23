@@ -12,9 +12,6 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   columnWidth: 'wide',
   textAlign: 'left',
   epubFlow: 'paginated',
-  pdfMode: 'single',
-  pdfScale: 1.0,
-  pdfAdaptTheme: true,
   autoHideToolbar: true,
 };
 
@@ -40,12 +37,16 @@ export function loadAppSettings(): AppSettings {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_APP_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const rawReader = { ...(parsed.reader ?? {}) } as Record<string, unknown>;
+    delete rawReader.pdfMode;
+    delete rawReader.pdfScale;
+    delete rawReader.pdfAdaptTheme;
     return {
       ...DEFAULT_APP_SETTINGS,
       ...parsed,
       reader: {
         ...DEFAULT_READER_SETTINGS,
-        ...(parsed.reader ?? {}),
+        ...(rawReader as Partial<typeof DEFAULT_READER_SETTINGS>),
       },
       accessibility: {
         ...DEFAULT_APP_SETTINGS.accessibility,

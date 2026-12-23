@@ -11,7 +11,6 @@ import {
 import { buildRouteHash, parseHash } from '../../context/RouterContext';
 import {
   DUPLICATE_BOOKMARK_MESSAGE,
-  areSameCanonicalPositions,
   isDuplicateBookmark,
 } from '../bookmarks';
 import type { AppSettings, BookRecord, Bookmark, Highlight, ReadingSession } from '../../types';
@@ -35,11 +34,9 @@ import { DEFAULT_APP_SETTINGS } from '../../storage/preferences';
 import {
   buildConciseDescription,
   cleanDescriptionText,
-  reconstructPdfPageParagraphs,
   splitIntoSentences,
 } from '../description';
 import {
-  computePdfProgressPercentage,
   computeTxtProgressPercentage,
   partitionParagraphHighlights,
 } from '../progress';
@@ -113,7 +110,7 @@ describe('Cover Art & Format Validation', () => {
 
   it('detects supported formats and rejects unsupported extensions', () => {
     expect(detectFormat('novel.EPUB')).toBe('epub');
-    expect(detectFormat('paper.pdf')).toBe('pdf');
+    expect(detectFormat('paper.pdf')).toBeNull();
     expect(detectFormat('notes.txt')).toBe('txt');
     expect(detectFormat('archive.zip')).toBeNull();
     expect(detectFormat('book.mobi')).toBeNull();
@@ -261,51 +258,6 @@ describe('Bookmark Canonical Deduplication & Pulse Theme Colors', () => {
     expect(DUPLICATE_BOOKMARK_MESSAGE).toBe(
       "You've already bookmarked this reading position."
     );
-  });
-
-  it('detects duplicate PDF bookmarks by page and optional scrollRatio', () => {
-    const existing = [
-      makeBookmark('bm-1', 'pdf-1', {
-        percentage: 33,
-        page: 4,
-        totalPages: 12,
-        label: 'Page 4 of 12',
-      }),
-    ];
-    expect(
-      isDuplicateBookmark(
-        existing,
-        {
-          bookId: 'pdf-1',
-          location: { percentage: 33, page: 4, totalPages: 12 },
-        },
-        'pdf'
-      )
-    ).toBe(true);
-    expect(
-      isDuplicateBookmark(
-        existing,
-        {
-          bookId: 'pdf-1',
-          location: { percentage: 42, page: 5, totalPages: 12 },
-        },
-        'pdf'
-      )
-    ).toBe(false);
-    expect(
-      areSameCanonicalPositions(
-        { percentage: 20, page: 2, scrollRatio: 0.45 },
-        { percentage: 20, page: 2, scrollRatio: 0.452 },
-        'pdf'
-      )
-    ).toBe(true);
-    expect(
-      areSameCanonicalPositions(
-        { percentage: 20, page: 2, scrollRatio: 0.45 },
-        { percentage: 20, page: 2, scrollRatio: 0.72 },
-        'pdf'
-      )
-    ).toBe(false);
   });
 
   it('detects duplicate TXT bookmarks by chapterIndex + charOffset even if page number reflows', () => {
@@ -732,36 +684,6 @@ describe('Automatic Book Description Extraction', () => {
     expect(splitIntoSentences(desc).length).toBeGreaterThanOrEqual(2);
   });
 
-  it('reconstructs PDF paragraphs from Y-positioned text items while dropping margin headers and joining hyphenation', () => {
-    const items = [
-      // Running top header near y=760 on 792pt page -> should be dropped
-      { str: 'Chapter 1', transform: [1, 0, 0, 10, 72, 765], height: 10, hasEOL: true },
-      // Body paragraph 1 (wrapped with hyphenation)
-      { str: 'Coastal cities have always negoti-', transform: [1, 0, 0, 12, 72, 680], height: 12, hasEOL: true },
-      { str: 'ated a delicate boundary with', transform: [1, 0, 0, 12, 72, 666], height: 12, hasEOL: true },
-      { str: 'rising tides and seasonal storms.', transform: [1, 0, 0, 12, 72, 652], height: 12, hasEOL: true },
-      // Large vertical gap -> paragraph 2
-      { str: 'Engineers and historians trace how', transform: [1, 0, 0, 12, 72, 616], height: 12, hasEOL: true },
-      { str: 'stone seawalls reshaped civic life.', transform: [1, 0, 0, 12, 72, 602], height: 12, hasEOL: true },
-      // Running bottom page number near y=20 on 792pt page -> dropped
-      { str: '12', transform: [1, 0, 0, 10, 290, 20], height: 10, hasEOL: true },
-    ];
-
-    const paragraphs = reconstructPdfPageParagraphs(items, 792);
-    expect(paragraphs).toHaveLength(2);
-    expect(paragraphs[0]).toBe(
-      'Coastal cities have always negotiated a delicate boundary with rising tides and seasonal storms.'
-    );
-    expect(paragraphs[1]).toBe(
-      'Engineers and historians trace how stone seawalls reshaped civic life.'
-    );
-
-    const desc = buildConciseDescription(paragraphs);
-    expect(desc).toBe(
-      'Coastal cities have always negotiated a delicate boundary with rising tides and seasonal storms. Engineers and historians trace how stone seawalls reshaped civic life.'
-    );
-  });
-
   it('returns empty string when input contains only sparse tokens or unparseable boilerplate', () => {
     expect(
       buildConciseDescription(['Page 1', 'Copyright © 2025. All rights reserved.', '12', 'Index'])
@@ -867,28 +789,6 @@ describe('Data Integrity & State Helpers', () => {
 });
 
 describe('Format Progress & Overlapping Highlights', () => {
-  it('never marks a 1-page PDF completed immediately on open while tracking zoom scroll', () => {
-    // Unscrollable 1-page PDF opens at 50%, not 100%
-    expect(
-      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 0, scrollRatio: 0 })
-    ).toBe(50);
-
-    // Zoomed scrollable 1-page PDF progresses along vertical scroll and completes near bottom
-    expect(
-      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 400, scrollRatio: 0 })
-    ).toBe(10);
-    expect(
-      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 400, scrollRatio: 0.5 })
-    ).toBe(53);
-    expect(
-      computePdfProgressPercentage({ page: 1, numPages: 1, maxScroll: 400, scrollRatio: 0.92 })
-    ).toBe(100);
-
-    // Multi-page PDF scales across total pages
-    expect(computePdfProgressPercentage({ page: 1, numPages: 4 })).toBe(25);
-    expect(computePdfProgressPercentage({ page: 4, numPages: 4 })).toBe(100);
-  });
-
   it('computes TXT progress cleanly for single-chapter and scrolled modes', () => {
     expect(
       computeTxtProgressPercentage({
@@ -1034,5 +934,100 @@ describe('Swipe Navigation & Reader Memoization Helpers', () => {
       tokens: READING_THEMES.sepia,
     };
     expect(areReaderPropsEqual(prevProps, nextWithThemeChange)).toBe(false);
+  });
+});
+
+describe('Backup Validation & Legacy PDF Compatibility', () => {
+  it('safely skips legacy PDF entries in older backups without failing EPUB/TXT restoration', async () => {
+    const legacyBackup = {
+      app: BACKUP_APP_ID,
+      backupVersion: BACKUP_VERSION,
+      backupType: BACKUP_TYPE,
+      createdAt: '2026-01-15T10:00:00.000Z',
+      preferences: DEFAULT_APP_SETTINGS,
+      books: [
+        {
+          identity: {
+            bookId: 'old-pdf-1',
+            title: 'Legacy Architecture Monograph',
+            author: 'A. Architect',
+            format: 'pdf',
+            fileSize: 2048,
+            addedAt: '2026-01-10T10:00:00.000Z',
+            sha256: 'a'.repeat(64),
+          },
+          progress: {
+            status: 'currently_reading',
+            isFavorite: false,
+            personalNotes: 'Legacy note',
+            readingSeconds: 120,
+            percentage: 50,
+            location: { percentage: 50, page: 2 },
+          },
+          bookmarks: [],
+          highlights: [],
+        },
+        {
+          identity: {
+            bookId: 'txt-legacy-1',
+            title: 'Quiet Notebook',
+            author: 'Local Text Document',
+            format: 'txt',
+            fileSize: 20,
+            addedAt: '2026-01-10T10:00:00.000Z',
+            sha256: '',
+          },
+          progress: {
+            status: 'currently_reading',
+            isFavorite: true,
+            personalNotes: 'Remember Chapter 1',
+            readingSeconds: 90,
+            percentage: 40,
+            location: { percentage: 40, chapterIndex: 0, charOffset: 5 },
+          },
+          bookmarks: [],
+          highlights: [],
+        },
+      ],
+    };
+
+    const parsed = parseAndValidateBackup(JSON.stringify(legacyBackup));
+    expect(parsed.unsupportedEntries).toHaveLength(1);
+    expect(parsed.unsupportedEntries?.[0]).toMatchObject({
+      title: 'Legacy Architecture Monograph',
+      format: 'pdf',
+    });
+    expect(parsed.books).toHaveLength(1);
+
+    const localTxt: BookRecord = {
+      id: 'local-txt-1',
+      title: 'Quiet Notebook',
+      author: 'Local Text Document',
+      description: '',
+      categories: ['Imported', 'TXT'],
+      format: 'txt',
+      fileSize: 20,
+      status: 'want_to_read',
+      isFavorite: false,
+      personalNotes: '',
+      addedAt: 1000,
+      progress: { percentage: 0 },
+      readingSeconds: 0,
+    };
+
+    const buf = new TextEncoder().encode('Quiet notebook body!').buffer;
+    const analysis = await analyzeBackupRestore({
+      backup: parsed,
+      books: [localTxt],
+      bookmarks: [],
+      highlights: [],
+      sessions: [],
+      currentSettings: DEFAULT_APP_SETTINGS,
+      getFileBuffer: async () => buf,
+    });
+    expect(analysis.matched).toHaveLength(1);
+    expect(analysis.matched[0].localBook.id).toBe('local-txt-1');
+    expect(analysis.matched[0].addsPersonalNotes).toBe(true);
+    expect(analysis.unsupportedEntries).toHaveLength(1);
   });
 });

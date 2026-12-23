@@ -3,7 +3,7 @@
  */
 
 export const EDGE_REVEAL_THRESHOLD_PX = 32;
-export const IDLE_HIDE_DELAY_MS = 2500;
+export const IDLE_HIDE_DELAY_MS = 2800;
 export const TAP_MOVE_TOLERANCE_PX = 6;
 export const SCROLL_HIDE_DOWN_THRESHOLD_PX = 20;
 export const SCROLL_REVEAL_UP_THRESHOLD_PX = 48;
@@ -152,7 +152,8 @@ export function isPointInsideActiveSelection(
   selection: Selection | null | undefined,
   clientX: number,
   clientY: number,
-  tolerancePx = 2
+  tolerancePx = 2,
+  belowTolerancePx = tolerancePx
 ): boolean {
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
     return false;
@@ -171,7 +172,7 @@ export function isPointInsideActiveSelection(
         clientX >= r.left - tolerancePx &&
         clientX <= r.right + tolerancePx &&
         clientY >= r.top - tolerancePx &&
-        clientY <= r.bottom + tolerancePx
+        clientY <= r.bottom + belowTolerancePx
       ) {
         return true;
       }
@@ -667,5 +668,206 @@ export function areReaderPropsEqual<
     if (!Object.is(prev[key], next[key])) return false;
   }
   return true;
+}
+
+const BLOCK_TAG_RE =
+  /^(P|DIV|LI|BLOCKQUOTE|PRE|SECTION|ARTICLE|HEADER|FOOTER|H[1-6]|DT|DD|TD|TH|CAPTION)$/i;
+
+function getEnclosingBlock(node: Node | null): Element | null {
+  let el = node instanceof Element ? node : node?.parentElement ?? null;
+  while (el && el.tagName !== 'BODY') {
+    if (BLOCK_TAG_RE.test(el.tagName)) return el;
+    el = el.parentElement;
+  }
+  return el;
+}
+
+interface TextSliceEntry {
+  node: Text;
+  start: number;
+  end: number;
+  block: Element | null;
+}
+
+function collectNonWhitespaceTextSlices(
+  rootEl: Element,
+  range: Range,
+  doc: Document
+): TextSliceEntry[] {
+  const slices: TextSliceEntry[] = [];
+  const walker = doc.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode() as Text | null;
+
+  while (node) {
+    const len = node.textContent?.length ?? 0;
+    if (len > 0) {
+      let cmpEnd = 1;
+      let cmpStart = -1;
+      try {
+        cmpEnd = range.comparePoint(node, len);
+        cmpStart = range.comparePoint(node, 0);
+      } catch {
+        node = walker.nextNode() as Text | null;
+        continue;
+      }
+
+      // Strictly before start
+      if (cmpEnd < 0 && node !== range.startContainer) {
+        node = walker.nextNode() as Text | null;
+        continue;
+      }
+      // Strictly after end
+      if (cmpStart > 0 && node !== range.endContainer) {
+        break;
+      }
+
+      const rawStart =
+        node === range.startContainer
+          ? Math.max(0, Math.min(len, range.startOffset))
+          : cmpStart >= 0
+          ? 0
+          : len;
+      const rawEnd =
+        node === range.endContainer
+          ? Math.max(0, Math.min(len, range.endOffset))
+          : cmpEnd <= 0
+          ? len
+          : 0;
+
+      if (rawEnd > rawStart) {
+        const subText = node.textContent!.slice(rawStart, rawEnd);
+        if (/\S/.test(subText)) {
+          slices.push({
+            node,
+            start: rawStart,
+            end: rawEnd,
+            block: getEnclosingBlock(node),
+          });
+        }
+      }
+    }
+    node = walker.nextNode() as Text | null;
+  }
+
+  // Trim leading whitespace at selection start and after block breaks/newlines,
+  // and trailing whitespace at selection end and before block breaks/newlines.
+  const out: TextSliceEntry[] = [];
+  for (let i = 0; i < slices.length; i++) {
+    const entry = slices[i];
+    const prevBlock = i > 0 ? slices[i - 1].block : null;
+    const nextBlock = i < slices.length - 1 ? slices[i + 1].block : null;
+    const full = entry.node.textContent ?? '';
+    let s = entry.start;
+    let e = entry.end;
+
+    const rawSlice = full.slice(s, e);
+    if (i === 0 || entry.block !== prevBlock || /^[\r\n]/.test(rawSlice)) {
+      const leadMatch = rawSlice.match(/^\s+/);
+      if (leadMatch) {
+        s += leadMatch[0].length;
+      }
+    }
+
+    if (e > s) {
+      const midSlice = full.slice(s, e);
+      if (
+        i === slices.length - 1 ||
+        entry.block !== nextBlock ||
+        /[\r\n]\s*$/.test(midSlice)
+      ) {
+        const trailMatch = midSlice.match(/\s+$/);
+        if (trailMatch) {
+          e -= trailMatch[0].length;
+        }
+      }
+    }
+
+    if (e > s && /\S/.test(full.slice(s, e))) {
+      out.push({ node: entry.node, start: s, end: e, block: entry.block });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Returns a cloned Range whose start and end boundaries are trimmed of pure
+ * leading/trailing whitespace without mutating the user's live DOM Selection.
+ */
+export function trimRangeEdges(
+  range: Range,
+  doc: Document = document
+): Range {
+  const rootEl =
+    range.commonAncestorContainer instanceof Element
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement ?? doc.body;
+  if (!rootEl) return range.cloneRange();
+
+  const slices = collectNonWhitespaceTextSlices(rootEl, range, doc);
+  if (slices.length === 0) return range.cloneRange();
+
+  const first = slices[0];
+  const last = slices[slices.length - 1];
+  const cloned = doc.createRange();
+  cloned.setStart(first.node, first.start);
+  cloned.setEnd(last.node, last.end);
+  return cloned;
+}
+
+/**
+ * Extracts tight glyph-line client rects strictly from non-whitespace #text
+ * slices inside `range`, eliminating inter-paragraph, margin, and line-break voids
+ * across any script (Latin, Malayalam, complex combining sequences, multiline).
+ */
+export function extractTextNodeClientRects(
+  rootEl: Element,
+  range: Range,
+  doc: Document = document
+): DOMRect[] {
+  const slices = collectNonWhitespaceTextSlices(rootEl, range, doc);
+  const rawRects: DOMRect[] = [];
+
+  for (const slice of slices) {
+    const sub = doc.createRange();
+    sub.setStart(slice.node, slice.start);
+    sub.setEnd(slice.node, slice.end);
+    for (const r of Array.from(sub.getClientRects())) {
+      if (r.width > 0.75 && r.height > 0.75) {
+        rawRects.push(r);
+      }
+    }
+  }
+
+  if (rawRects.length <= 1) return rawRects;
+
+  // Merge contiguous horizontal runs on the same visual line (e.g. inline spans)
+  // while never bridging across separate wrapped lines or empty whitespace gaps.
+  const merged: DOMRect[] = [];
+  for (const r of rawRects) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      Math.abs(prev.top - r.top) <= 3 &&
+      Math.abs(prev.bottom - r.bottom) <= 3 &&
+      r.left <= prev.right + 2 &&
+      r.right >= prev.left - 2
+    ) {
+      const nextLeft = Math.min(prev.left, r.left);
+      const nextTop = Math.min(prev.top, r.top);
+      const nextRight = Math.max(prev.right, r.right);
+      const nextBottom = Math.max(prev.bottom, r.bottom);
+      merged[merged.length - 1] = new DOMRect(
+        nextLeft,
+        nextTop,
+        nextRight - nextLeft,
+        nextBottom - nextTop
+      );
+    } else {
+      merged.push(r);
+    }
+  }
+
+  return merged;
 }
 

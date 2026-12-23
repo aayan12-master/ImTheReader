@@ -6,6 +6,7 @@ export interface SelectionDraft {
   quote: string;
   x: number;
   y: number;
+  bottom?: number;
   existingHighlightId?: string;
   initialColor?: HighlightColorId;
   initialNote?: string;
@@ -35,6 +36,7 @@ export const HighlightPopover = React.forwardRef<
   const [note, setNote] = useState('');
   const [showNoteInput, setShowNoteInput] = useState(false);
   const localRef = React.useRef<HTMLDivElement | null>(null);
+  const noteTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
   const [viewport, setViewport] = useState(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1024,
@@ -74,12 +76,20 @@ export const HighlightPopover = React.forwardRef<
     if (typeof window === 'undefined' || !draft) return;
     const syncViewport = () => {
       const vv = window.visualViewport;
-      setViewport({
+      const next = {
         width: vv ? vv.width : window.innerWidth,
         height: vv ? vv.height : window.innerHeight,
         offsetTop: vv ? vv.offsetTop : 0,
         offsetLeft: vv ? vv.offsetLeft : 0,
-      });
+      };
+      setViewport((prev) =>
+        prev.width === next.width &&
+        prev.height === next.height &&
+        prev.offsetTop === next.offsetTop &&
+        prev.offsetLeft === next.offsetLeft
+          ? prev
+          : next
+      );
     };
     syncViewport();
     window.addEventListener('resize', syncViewport);
@@ -123,7 +133,8 @@ export const HighlightPopover = React.forwardRef<
   const minTop = viewport.offsetTop + margin;
   const maxTop = Math.max(minTop, viewport.offsetTop + vh - usedHeight - margin);
   const preferBelow = draft.y - viewport.offsetTop < usedHeight + 24;
-  const rawTop = preferBelow ? draft.y + 18 : draft.y - usedHeight - 10;
+  const anchorBottom = draft.bottom ?? draft.y + 18;
+  const rawTop = preferBelow ? anchorBottom + 10 : draft.y - usedHeight - 10;
   const top = Math.max(minTop, Math.min(maxTop, rawTop));
 
   return (
@@ -143,16 +154,25 @@ export const HighlightPopover = React.forwardRef<
       role="dialog"
       aria-label="Highlight and note editor"
       onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
     >
       <div className="flex items-start justify-between gap-2 min-w-0">
-        <p className="font-editorial text-xs italic opacity-80 line-clamp-2 min-w-0 break-words [overflow-wrap:anywhere]">
+        <p className="font-editorial text-xs italic opacity-90 line-clamp-2 min-w-0 break-words [overflow-wrap:anywhere]">
           “{draft.quote}”
         </p>
         <button
           type="button"
           onClick={onClose}
           aria-label="Dismiss selection toolbar"
-          className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md opacity-70 hover:opacity-100 shrink-0"
+          style={{ color: tokens.primaryText }}
+          className={`inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 shrink-0 ${
+            tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10'
+          }`}
         >
           <X className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
         </button>
@@ -160,7 +180,11 @@ export const HighlightPopover = React.forwardRef<
 
       {/* Swatches */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div
+          className="flex items-center gap-0.5 sm:gap-2"
+          role="group"
+          aria-label="Highlight colors"
+        >
           {COLOR_ORDER.map((cid) => {
             const swatch = tokens.highlightColors[cid];
             const selected = color === cid;
@@ -169,24 +193,44 @@ export const HighlightPopover = React.forwardRef<
                 key={cid}
                 type="button"
                 aria-label={`Highlight ${swatch.label}`}
+                aria-pressed={selected}
                 onClick={() => setColor(cid)}
-                style={{
-                  backgroundColor: swatch.swatch,
-                  outline: selected
-                    ? `2px solid ${tokens.primaryText}`
-                    : 'none',
-                  outlineOffset: '2px',
-                }}
-                className="h-7 w-7 sm:h-6 sm:w-6 rounded-full transition-transform hover:scale-110 shrink-0"
-              />
+                className="inline-flex h-11 w-11 sm:h-7 sm:w-7 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 shrink-0"
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    backgroundColor: swatch.swatch,
+                    outline: selected
+                      ? `2px solid ${tokens.primaryText}`
+                      : 'none',
+                    outlineOffset: '2px',
+                  }}
+                  className="h-6 w-6 rounded-full transition-transform motion-reduce:transition-none hover:scale-110"
+                />
+              </button>
             );
           })}
         </div>
 
         <button
           type="button"
-          onClick={() => setShowNoteInput((v) => !v)}
-          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium hover:bg-black/10"
+          aria-expanded={showNoteInput}
+          onClick={() => {
+            setShowNoteInput((v) => {
+              const next = !v;
+              if (next) {
+                window.requestAnimationFrame(() => {
+                  noteTextareaRef.current?.focus();
+                });
+              }
+              return next;
+            });
+          }}
+          style={{ borderColor: tokens.borderColor }}
+          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 ${
+            tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-black/10'
+          }`}
         >
           <StickyNote className="h-3.5 w-3.5" />
           <span>{showNoteInput ? 'Hide note' : 'Add note'}</span>
@@ -195,17 +239,18 @@ export const HighlightPopover = React.forwardRef<
 
       {showNoteInput && (
         <textarea
+          ref={noteTextareaRef}
           value={note}
           onChange={(e) => setNote(e.target.value)}
           rows={3}
-          autoFocus
+          aria-label="Margin note for highlighted passage"
           placeholder="Write a margin note for this passage..."
           style={{
             backgroundColor: tokens.background,
             color: tokens.primaryText,
             borderColor: tokens.borderColor,
           }}
-          className="w-full rounded-xl border p-2.5 text-base sm:text-xs leading-relaxed focus:outline-none"
+          className="w-full rounded-xl border p-2.5 text-base sm:text-xs leading-relaxed focus-visible:outline-2 focus-visible:outline-offset-2"
         />
       )}
 
@@ -213,8 +258,12 @@ export const HighlightPopover = React.forwardRef<
         {draft.existingHighlightId && onDelete ? (
           <button
             type="button"
+            aria-label="Delete highlight"
             onClick={() => onDelete(draft.existingHighlightId!)}
-            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs text-red-500 hover:bg-red-500/10"
+            style={{ color: tokens.isDark ? '#F49B92' : '#B42318' }}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-2 sm:py-1.5 min-h-[44px] sm:min-h-[34px] text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 ${
+              tokens.isDark ? 'hover:bg-white/10' : 'hover:bg-red-500/10'
+            }`}
           >
             <Trash2 className="h-3.5 w-3.5" /> Delete
           </button>
@@ -224,12 +273,13 @@ export const HighlightPopover = React.forwardRef<
 
         <button
           type="button"
+          aria-label={draft.existingHighlightId ? 'Update highlight' : 'Save Highlight'}
           onClick={() => onSave(color, note.trim())}
           style={{
             backgroundColor: tokens.primaryText,
             color: tokens.background,
           }}
-          className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium hover:opacity-90"
+          className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 sm:py-1.5 min-h-[44px] sm:min-h-0 text-xs font-medium hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2"
         >
           <Check className="h-3.5 w-3.5" />
           <span>{draft.existingHighlightId ? 'Update' : 'Save Highlight'}</span>

@@ -129,7 +129,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
           </h1>
           <p className="mt-1 sm:mt-1.5 text-sm text-[var(--site-charcoal)] max-w-xl">
             {books.length === 0
-              ? 'Your quiet reading table is ready. Import an EPUB, PDF, or TXT book to begin.'
+              ? 'Your quiet reading table is ready. Import an EPUB or TXT book to begin.'
               : `You have ${books.length} ${
                   books.length === 1 ? 'volume' : 'volumes'
                 } on your shelf and ${highlights.length} saved ${
@@ -266,7 +266,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onOpenImport }) => {
                 Begin your private library
               </h2>
               <p className="mt-2 text-sm text-[var(--site-charcoal)] max-w-md">
-                Import an EPUB, PDF, or TXT book from your device to create your
+                Import an EPUB or TXT book from your device to create your
                 personal reading library.
               </p>
               <div className="mt-5 flex flex-wrap justify-center gap-3">

@@ -539,6 +539,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
         preparedBooks.push({
           localBookId: match.localBook.id,
           verifiedSha256: match.verifiedSha256,
+          description: match.backupEntry.identity.description,
           applyProgress,
           progress: match.backupEntry.progress,
           bookmarks: preparedBookmarks,
@@ -560,6 +561,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({
         keptLocalProgressCount,
         overwroteProgressCount,
         unavailableBooks: analysis.unavailable,
+        unsupportedEntries: analysis.unsupportedEntries,
         preferencesRestored: restorePreferences,
       };
     },

@@ -143,7 +143,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               Drop books to add to ImTheReader
             </p>
             <p className="mt-1 text-sm text-[var(--site-charcoal)]">
-              Supports .epub, .pdf, and .txt files
+              Supports .epub and .txt files
             </p>
           </div>
         </div>
@@ -210,7 +210,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             className={`w-full flex items-center justify-center gap-2 rounded-xl bg-[var(--site-ink)] text-[var(--site-surface)] font-medium text-sm py-2.5 px-3 hover:opacity-90 transition-opacity ${
               sidebarCollapsed ? 'px-0' : ''
             }`}
-            title="Import Book (.epub, .pdf, .txt)"
+            title="Import Book (.epub, .txt)"
           >
             <Plus className="h-4 w-4 shrink-0" />
             {!sidebarCollapsed && (
@@ -535,7 +535,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               className="w-full flex items-center gap-3 rounded-xl px-4 py-3 text-left text-sm font-medium bg-[var(--site-ink)] text-[var(--site-surface)]"
             >
               <Plus className="h-5 w-5" />
-              <span>Import EPUB, PDF or TXT</span>
+              <span>Import EPUB or TXT</span>
             </button>
           </div>
         </div>

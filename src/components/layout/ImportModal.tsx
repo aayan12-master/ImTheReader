@@ -101,7 +101,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               Import Books
             </h2>
             <p className="mt-1 text-sm text-[var(--site-charcoal)]">
-              Add EPUB, PDF, or TXT files directly to your local shelf.
+              Add EPUB or TXT files directly to your local shelf.
             </p>
           </div>
           <button
@@ -130,7 +130,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           <input
             ref={inputRef}
             type="file"
-            accept=".epub,.pdf,.txt,application/epub+zip,application/pdf,text/plain"
+            accept=".epub,.txt,application/epub+zip,text/plain"
             multiple
             className="sr-only"
             onChange={(e) => {
@@ -157,7 +157,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             </button>
           </p>
           <p className="mt-1.5 text-xs text-[var(--site-muted)]">
-            Supports .epub, .pdf, and .txt up to 150 MB
+            Supports .epub and .txt up to 150 MB
           </p>
         </div>
 
