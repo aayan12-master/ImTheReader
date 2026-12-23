@@ -1,0 +1,8 @@
+# Copy to `.dev.vars` for local `wrangler dev` only.
+# NEVER commit `.dev.vars` or real secrets.
+# Generate a strong random salt with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+RATE_LIMIT_SALT=replace-with-64-hex-random-secret
+ENVIRONMENT=development
+ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+ALLOW_INSECURE_HTTP=true

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/",
+  "name": "imthereader-sync-relay",
+  "main": "src/index.ts",
+  // Update to your deployment date when running `wrangler deploy` if desired.
+  "compatibility_date": "2026-08-24",
+  "workers_dev": true,
+  "observability": {
+    "enabled": false
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "vars": {
+    "ENVIRONMENT": "production",
+    // Comma-separated exact HTTPS origins allowed to call this relay.
+    // Never use "*" in production. Override via Wrangler dashboard or vars.
+    "ALLOWED_ORIGINS": "https://imthereader.example.com"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "imthereader-sync-relay",
+      "database_id": "<REPLACE_WITH_D1_DATABASE_ID>",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Workers Rate Limiting bindings (per-PoP fast edge shield, period must be 10 or 60s).
+  // D1-backed HMAC-IP buckets enforce exact cross-PoP limits for pairing routes.
+  "ratelimits": [
+    {
+      "name": "PAIR_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "SYNC_RATE_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 120,
+        "period": 60
+      }
+    }
+  ]
+}
