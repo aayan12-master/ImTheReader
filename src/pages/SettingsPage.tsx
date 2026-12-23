@@ -30,6 +30,7 @@ import {
 } from '../themes/readingThemes';
 import { resolveCustomColorVisuals } from '../books/highlightStyles';
 import { HighlightStylesSection } from '../components/settings/HighlightStylesSection';
+import { SyncDevicesSection } from '../components/settings/SyncDevicesSection';
 import { formatBytes, getLocalDateKey } from '../utils/format';
 
 export const SettingsPage: React.FC = () => {
@@ -739,6 +740,9 @@ export const SettingsPage: React.FC = () => {
         </div>
       </section>
 
+      {/* Encrypted Metadata Sync & Paired Devices */}
+      <SyncDevicesSection onNotify={showNotice} />
+
       {/* Backup & Restore */}
       <section
         aria-labelledby="backup-restore-heading"
@@ -759,6 +763,10 @@ export const SettingsPage: React.FC = () => {
           <p className="mt-1 text-xs text-[var(--site-muted)]">
             Custom highlight styles and purpose labels are preserved with your
             preferences and highlight metadata.
+          </p>
+          <p className="mt-1 text-xs text-[var(--site-muted)]">
+            Backup restoration updates this device locally and does not
+            automatically generate sync operations.
           </p>
           <p className="mt-1 text-xs text-[var(--site-muted)]">
             Exported backup files stay strictly on your device and never leave

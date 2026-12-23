@@ -11,8 +11,10 @@ import {
 } from 'lucide-react';
 import type { ReadingStatus } from '../types';
 import { useLibrary } from '../context/LibraryContext';
+import { useSync } from '../context/SyncContext';
 import { useTheme } from '../context/ThemeContext';
 import { useRouter } from '../context/RouterContext';
+import { SYNC_MAX_NOTE_BYTES } from '../types/sync';
 import { BookCover } from '../components/layout/BookCover';
 import { READING_THEMES } from '../themes/readingThemes';
 import { resolveHighlightVisuals } from '../books/highlightStyles';
@@ -45,6 +47,7 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
     removeBook,
   } = useLibrary();
   const { navigate, goBack } = useRouter();
+  const { statusSnapshot } = useSync();
   const { resolvedSiteTheme } = useTheme();
   const siteTokens =
     READING_THEMES[resolvedSiteTheme === 'dark' ? 'dark' : 'paper'];
@@ -57,6 +60,13 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
   const [notesDraft, setNotesDraft] = useState(libraryBook?.personalNotes ?? '');
   const [notesSavedAt, setNotesSavedAt] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const isNotesOverSyncCap = useMemo(
+    () => new TextEncoder().encode(notesDraft).byteLength > SYNC_MAX_NOTE_BYTES * 4,
+    [notesDraft]
+  );
+  const syncActiveForNotes =
+    statusSnapshot.enabled && statusSnapshot.paired && isNotesOverSyncCap;
 
   useEffect(() => {
     setNotesDraft(libraryBook?.personalNotes ?? '');
@@ -322,7 +332,8 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
               </h2>
               {notesSavedAt && (
                 <span className="inline-flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-400">
-                  <Check className="h-3.5 w-3.5" /> Saved
+                  <Check className="h-3.5 w-3.5" />{' '}
+                  {syncActiveForNotes ? 'Saved locally' : 'Saved'}
                 </span>
               )}
             </div>
@@ -336,6 +347,16 @@ export const BookDetailsPage: React.FC<BookDetailsPageProps> = ({
               placeholder="Write your reflections, themes, or reading questions for this book..."
               className="w-full rounded-xl border border-[var(--site-border-strong)] bg-[var(--site-bg)] p-3.5 text-base sm:text-sm leading-relaxed placeholder:text-[var(--site-muted)]"
             />
+            {syncActiveForNotes && (
+              <p
+                role="status"
+                data-testid="notes-sync-limit-warning"
+                className="text-xs text-[var(--site-charcoal)]"
+              >
+                This note exceeds the 64 KB sync limit. It is saved safely on
+                this device, but will not sync to other devices.
+              </p>
+            )}
             <div className="flex justify-end">
               <button
                 type="button"

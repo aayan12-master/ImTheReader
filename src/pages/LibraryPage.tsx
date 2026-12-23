@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
+  FileWarning,
   Heart,
   LayoutGrid,
   List,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { BookFormat, ReadingStatus } from '../types';
 import { useLibrary } from '../context/LibraryContext';
+import { useSync } from '../context/SyncContext';
 import { useTheme } from '../context/ThemeContext';
 import { useRouter } from '../context/RouterContext';
 import { BookCover } from '../components/layout/BookCover';
@@ -32,8 +34,18 @@ const STATUS_LABELS: Record<ReadingStatus, string> = {
 
 export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
   const { books, toggleFavorite, isLoading } = useLibrary();
+  const { pendingBooks, refreshSyncState } = useSync();
   const { settings, updateSettings } = useTheme();
   const { navigate } = useRouter();
+
+  useEffect(() => {
+    void refreshSyncState();
+  }, [books.length, refreshSyncState]);
+
+  const awaitingLocalBooks = useMemo(
+    () => pendingBooks.filter((p) => !p.libraryRemoved),
+    [pendingBooks]
+  );
 
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -182,6 +194,56 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ onOpenImport }) => {
       </header>
 
       {/* Empty Library State */}
+      {awaitingLocalBooks.length > 0 && (
+        <section
+          aria-label="Synchronized books awaiting local files"
+          data-testid="library-pending-books-banner"
+          className="rounded-2xl border border-[var(--site-border-strong)] bg-[var(--site-surface)] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <FileWarning
+              className="h-5 w-5 shrink-0 mt-0.5 text-[var(--site-terracotta-strong)]"
+              aria-hidden="true"
+            />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold">
+                {awaitingLocalBooks.length} synchronized{' '}
+                {awaitingLocalBooks.length === 1 ? 'book is' : 'books are'}{' '}
+                waiting for local files
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--site-charcoal)] break-words [overflow-wrap:anywhere]">
+                Import the matching original EPUB or TXT file to resume:{' '}
+                {awaitingLocalBooks
+                  .slice(0, 3)
+                  .map((pb) => pb.title)
+                  .join(', ')}
+                {awaitingLocalBooks.length > 3
+                  ? ` and ${awaitingLocalBooks.length - 3} more`
+                  : ''}
+                .
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenImport()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--site-ink)] text-[var(--site-surface)] px-3.5 py-2 min-h-[40px] text-xs font-medium hover:opacity-90"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Import File</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate({ name: 'settings' })}
+              className="inline-flex items-center rounded-xl border border-[var(--site-border-strong)] px-3.5 py-2 min-h-[40px] text-xs font-medium hover:bg-[var(--site-hover)]"
+            >
+              Manage in Settings
+            </button>
+          </div>
+        </section>
+      )}
+
       {books.length === 0 ? (
         <section
           onDragOver={(e) => e.preventDefault()}
