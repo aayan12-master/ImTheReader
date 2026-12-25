@@ -8,6 +8,8 @@ import type {
 } from '../types';
 
 export const SYNC_PROTOCOL_VERSION = 1;
+export const PAIRING_PROTOCOL_VERSION = 2;
+export const PAIRING_CODE_LENGTH = 12; // 12 Crockford Base32 chars = 60 bits CSPRNG entropy
 export const SYNC_MAX_PACKET_BYTES = 256 * 1024; // 256 KB ciphertext hard cap
 export const SYNC_MAX_QUOTE_CHARS = 4096;
 export const SYNC_MAX_NOTE_BYTES = 16 * 1024;
@@ -45,6 +47,7 @@ export type SyncStatus =
   | 'synchronizing'
   | 'synced'
   | 'offline_pending'
+  | 're_pair_required'
   | 'error';
 
 export type SyncEntityType =
@@ -100,10 +103,23 @@ export interface PairedDeviceRecord {
   name: string;
   identitySignPubJwk: JsonWebKey;
   identityEcdhPubJwk: JsonWebKey;
+  identityEcdhVerified?: boolean;
+  identityEcdhSource?: 'self' | 'pairing_v2' | 'signed_roster' | 'signed_device_meta';
+  ephemeralPairingEcdhJwk?: JsonWebKey;
+  rotationDeferredAtEpoch?: number;
   pairedAt: number;
   lastSeenAt?: number;
   revokedAt?: number;
+  metaHlc?: string;
+  rosterHlc?: string;
   isCurrentDevice: boolean;
+}
+
+export interface DeviceRosterEntry {
+  deviceId: string;
+  name: string;
+  identitySignPubJwk: JsonWebKey;
+  identityEcdhPubJwk: JsonWebKey;
 }
 
 export interface SyncEntityHlcIndex {
@@ -113,6 +129,22 @@ export interface SyncEntityHlcIndex {
   highlights: Record<string, string>; // key: highlightId
   styles: Record<string, string>; // key: styleId
   prefs: Record<string, string>; // key: pref field path (e.g. "reader.fontSize")
+}
+
+export interface PendingEpochRotationRecord {
+  targetDeviceId: string;
+  oldEpoch: number;
+  newEpoch: number;
+  opId?: string;
+  deviceSeq?: number;
+  hlc?: string;
+  rotationToken?: string;
+  pushed: boolean;
+  rotPacket?: EncryptedSyncPacket;
+  newSyncKey: CryptoKey;
+  deferredKeyPeerIds: string[];
+  createdAt: number;
+  lastError?: string;
 }
 
 export interface SyncStateRecord {
@@ -127,6 +159,11 @@ export interface SyncStateRecord {
   lastHlc?: string;
   lastSyncedAt?: number;
   lastError?: string;
+  repairRequired?: boolean;
+  repairReason?: string;
+  repairDetectedAt?: number;
+  lastKnownServerEpoch?: number;
+  pendingRotation?: PendingEpochRotationRecord;
   entityHlcs?: SyncEntityHlcIndex;
   // Structured-cloneable Web Crypto keys stored strictly in local IndexedDB
   identitySignPublicKey?: CryptoKey;
@@ -137,6 +174,7 @@ export interface SyncStateRecord {
   identityEcdhPublicJwk?: JsonWebKey;
   syncKey?: CryptoKey;
   previousSyncKeys?: Record<number, CryptoKey>;
+  previousSyncKeyReplacedAt?: Record<number, number>;
 }
 
 export interface SyncOutboxItem {
@@ -222,8 +260,42 @@ export interface SyncConflictRecord {
   resolved: boolean;
 }
 
+export interface PairingRevealA {
+  v: typeof PAIRING_PROTOCOL_VERSION;
+  ePubA: JsonWebKey;
+  idEcdhPubA: JsonWebKey;
+  nonceA: string;
+  sigA: string;
+}
+
+export interface PairingRevealB {
+  v: typeof PAIRING_PROTOCOL_VERSION;
+  ePubB: JsonWebKey;
+  idEcdhPubB: JsonWebKey;
+  nonceB: string;
+  sigB: string;
+}
+
+export interface PairingTranscriptFields {
+  v: typeof PAIRING_PROTOCOL_VERSION;
+  pairingId: string;
+  groupId: string;
+  initiatorDeviceId: string;
+  claimerDeviceId: string;
+  pubSignA: JsonWebKey;
+  pubSignB: JsonWebKey;
+  idEcdhPubA: JsonWebKey;
+  idEcdhPubB: JsonWebKey;
+  commitA: string;
+  commitB: string;
+  ePubA: JsonWebKey;
+  ePubB: JsonWebKey;
+  nonceA: string;
+  nonceB: string;
+}
+
 export interface WrappedKeyBundle {
-  v: typeof SYNC_PROTOCOL_VERSION;
+  v: typeof SYNC_PROTOCOL_VERSION | typeof PAIRING_PROTOCOL_VERSION;
   purpose: 'pair_wrap' | 'key_rotation';
   contextId: string; // pairingId or `epoch-${keyEpoch}`
   fromDeviceId: string;

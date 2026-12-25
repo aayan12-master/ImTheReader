@@ -621,6 +621,32 @@ export async function hasAppliedSyncOp(opId: string): Promise<boolean> {
   return Boolean(entry);
 }
 
+export async function getAppliedSyncOp(
+  opId: string
+): Promise<SyncAppliedOpRecord | undefined> {
+  const db = await getDB();
+  return db.get('syncAppliedOps', opId);
+}
+
+export async function pruneAppliedSyncOpsBefore(
+  cutoffMs: number,
+  limit = 200
+): Promise<number> {
+  const db = await getDB();
+  const tx = db.transaction('syncAppliedOps', 'readwrite');
+  const index = tx.store.index('by-applied');
+  const range = IDBKeyRange.upperBound(cutoffMs);
+  let cursor = await index.openCursor(range);
+  let deleted = 0;
+  while (cursor && deleted < limit) {
+    await cursor.delete();
+    deleted += 1;
+    cursor = await cursor.continue();
+  }
+  await tx.done;
+  return deleted;
+}
+
 export async function recordAppliedSyncOp(
   record: SyncAppliedOpRecord
 ): Promise<void> {

@@ -87,7 +87,11 @@ export function corsPreflightResponse(
 
 export function assertHttpsOrDev(url: URL, env: Env): boolean {
   const isHttps = url.protocol === 'https:';
-  if (!isHttps && env.ALLOW_INSECURE_HTTP !== 'true') {
+  const envName = env.ENVIRONMENT?.trim().toLowerCase();
+  const allowInsecure =
+    env.ALLOW_INSECURE_HTTP === 'true' &&
+    (envName === 'development' || envName === 'test');
+  if (!isHttps && !allowInsecure) {
     throw new ApiError(400, 'https_required', 'HTTPS is required for all relay requests.');
   }
   return isHttps;
@@ -158,7 +162,11 @@ export async function readBodyTextWithLimit(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder('utf-8', { fatal: true }).decode(merged);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(merged);
+  } catch {
+    throw new ApiError(400, 'invalid_encoding', 'Request body must be valid UTF-8.');
+  }
 }
 
 export function parseJsonObject(rawBody: string): Record<string, unknown> {

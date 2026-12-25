@@ -9,6 +9,7 @@ import {
   MIN_PACKET_CIPHERTEXT_BYTES,
   PAIR_CODE_MIN_TTL_MS,
   PAIR_CODE_TTL_MS,
+  PAIRING_PROTOCOL_VERSION,
   SYNC_PROTOCOL_VERSION,
 } from './env.ts';
 import { canonicalizePacketAad, decodeBase64Strict } from './crypto.ts';
@@ -24,6 +25,18 @@ const ALLOWED_PACKET_KEYS = new Set([
   'groupId',
   'senderDeviceId',
   'deviceSeq',
+  'keyEpoch',
+  'iv',
+  'ciphertext',
+  'aad',
+]);
+
+const ALLOWED_WRAPPED_BUNDLE_KEYS = new Set([
+  'v',
+  'purpose',
+  'contextId',
+  'fromDeviceId',
+  'toDeviceId',
   'keyEpoch',
   'iv',
   'ciphertext',
@@ -96,13 +109,97 @@ export function validateEncDeviceInfo(value: unknown): string | null {
   return value;
 }
 
-export function validateWrappedBundleJson(value: unknown): string {
+export function assertSha256Hex(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string' || !SHA256_HEX_RE.test(value)) {
+    throw new ApiError(
+      400,
+      'invalid_hash',
+      `${fieldName} must be a 64-character lowercase SHA-256 hex digest.`
+    );
+  }
+  return value;
+}
+
+export function assertPairingNonce(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string') {
+    throw new ApiError(400, 'invalid_nonce', `${fieldName} must be a base64 string.`);
+  }
+  const bytes = decodeBase64Strict(value, 32);
+  if (bytes.byteLength !== 32) {
+    throw new ApiError(400, 'invalid_nonce', `${fieldName} must decode to exactly 32 bytes.`);
+  }
+  return value;
+}
+
+export interface WrappedBundleExpectedContext {
+  pairingId: string;
+  contextId?: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  keyEpoch: number;
+  transcriptHash: string;
+}
+
+export function validateWrappedBundleJson(
+  value: unknown,
+  expected: WrappedBundleExpectedContext
+): string {
+  if (!expected || typeof expected !== 'object') {
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'Missing expected pairing context for wrappedBundle validation.'
+    );
+  }
+  const expectedPairingId = assertSafeId(expected.pairingId, 'pairingId');
+  const expectedContextId =
+    expected.contextId !== undefined
+      ? assertSafeId(expected.contextId, 'contextId')
+      : expectedPairingId;
+  if (expectedContextId !== expectedPairingId) {
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'Expected wrappedBundle contextId does not match pairingId.'
+    );
+  }
+  const expectedFromDeviceId = assertSafeId(expected.fromDeviceId, 'fromDeviceId');
+  const expectedToDeviceId = assertSafeId(expected.toDeviceId, 'toDeviceId');
+  if (expectedFromDeviceId === expectedToDeviceId) {
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'wrappedBundle sender and recipient must be distinct devices.'
+    );
+  }
+  if (
+    typeof expected.keyEpoch !== 'number' ||
+    !Number.isSafeInteger(expected.keyEpoch) ||
+    expected.keyEpoch < 1
+  ) {
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'Expected wrappedBundle keyEpoch must be a positive safe integer.'
+    );
+  }
+  const expectedTranscriptHash = assertSha256Hex(expected.transcriptHash, 'transcriptHash');
+
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new ApiError(400, 'invalid_wrapped_bundle', 'wrappedBundle must be an object.');
   }
   const obj = value as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_WRAPPED_BUNDLE_KEYS.has(key)) {
+      throw new ApiError(
+        400,
+        'invalid_wrapped_bundle',
+        `Unexpected field "${key}" in wrappedBundle.`
+      );
+    }
+  }
   if (
-    obj.v !== SYNC_PROTOCOL_VERSION ||
+    obj.v !== PAIRING_PROTOCOL_VERSION ||
     obj.purpose !== 'pair_wrap' ||
     typeof obj.contextId !== 'string' ||
     typeof obj.fromDeviceId !== 'string' ||
@@ -114,7 +211,42 @@ export function validateWrappedBundleJson(value: unknown): string {
     typeof obj.ciphertext !== 'string' ||
     typeof obj.aad !== 'string'
   ) {
-    throw new ApiError(400, 'invalid_wrapped_bundle', 'wrappedBundle has invalid fields.');
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'wrappedBundle must use pairing protocol v2 with valid fields.'
+    );
+  }
+  const contextId = assertSafeId(obj.contextId, 'contextId');
+  const fromDeviceId = assertSafeId(obj.fromDeviceId, 'fromDeviceId');
+  const toDeviceId = assertSafeId(obj.toDeviceId, 'toDeviceId');
+  if (
+    contextId !== expectedPairingId ||
+    fromDeviceId !== expectedFromDeviceId ||
+    toDeviceId !== expectedToDeviceId ||
+    obj.keyEpoch !== expected.keyEpoch
+  ) {
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'wrappedBundle metadata does not match the pairing session.'
+    );
+  }
+  const expectedAad = JSON.stringify({
+    contextId: expectedPairingId,
+    fromDeviceId: expectedFromDeviceId,
+    keyEpoch: expected.keyEpoch,
+    purpose: 'pair_wrap',
+    toDeviceId: expectedToDeviceId,
+    transcriptHash: expectedTranscriptHash,
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+  if (obj.aad !== expectedAad) {
+    throw new ApiError(
+      400,
+      'invalid_wrapped_bundle',
+      'wrappedBundle AAD does not match the authenticated pairing transcript.'
+    );
   }
   const ivBytes = decodeBase64Strict(obj.iv, MAX_PACKET_IV_BYTES);
   if (ivBytes.byteLength !== MAX_PACKET_IV_BYTES) {

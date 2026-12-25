@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Zero-plaintext Cloudflare Workers + D1 encrypted metadata sync relay for ImTheReader",
   "scripts": {
-    "typecheck": "node ../node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "typecheck": "node ../node_modules/typescript/bin/tsc -p tsconfig.json --noEmit && node ../node_modules/typescript/bin/tsc -p tsconfig.test.json --noEmit",
     "test": "node ../node_modules/vitest/vitest.mjs run --config vitest.config.ts",
     "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy",

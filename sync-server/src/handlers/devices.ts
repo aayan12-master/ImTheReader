@@ -1,6 +1,6 @@
 import { MAX_CONTROL_BODY_BYTES, type Env } from '../env.ts';
 import { authenticateMemberDevice, enforceEdgeRateLimit } from '../auth.ts';
-import type { PublicP256Jwk } from '../crypto.ts';
+import { timingSafeEqualStrings, type PublicP256Jwk } from '../crypto.ts';
 import {
   ApiError,
   assertJsonContentType,
@@ -8,6 +8,7 @@ import {
   parseJsonObject,
   readBodyTextWithLimit,
 } from '../http.ts';
+import { assertSha256Hex } from '../validation.ts';
 
 interface DeviceListRow {
   device_id: string;
@@ -131,11 +132,11 @@ export async function handleRevokeDevice(
     if (newKeyEpoch !== undefined) {
       const updated = await env.DB.prepare(
         `UPDATE groups
-         SET current_key_epoch = ?, updated_at = ?
+         SET current_key_epoch = ?, updated_at = ?, last_epoch_device_id = ?, last_epoch_token = NULL
          WHERE group_id = ? AND current_key_epoch = ?
          RETURNING current_key_epoch`
       )
-        .bind(newKeyEpoch, nowMs, authDevice.groupId, authDevice.currentKeyEpoch)
+        .bind(newKeyEpoch, nowMs, authDevice.deviceId, authDevice.groupId, authDevice.currentKeyEpoch)
         .first<{ current_key_epoch: number }>();
       actualEpoch = updated?.current_key_epoch ?? authDevice.currentKeyEpoch;
     }
@@ -183,9 +184,9 @@ export async function handleRevokeDevice(
     stmts.push(
       env.DB.prepare(
         `UPDATE groups
-         SET current_key_epoch = ?, updated_at = ?
+         SET current_key_epoch = ?, updated_at = ?, last_epoch_device_id = ?, last_epoch_token = NULL
          WHERE group_id = ? AND current_key_epoch = ?`
-      ).bind(newKeyEpoch, nowMs, authDevice.groupId, authDevice.currentKeyEpoch)
+      ).bind(newKeyEpoch, nowMs, authDevice.deviceId, authDevice.groupId, authDevice.currentKeyEpoch)
     );
     stmts.push(
       env.DB.prepare(
@@ -234,17 +235,74 @@ export async function handleAdvanceEpoch(
   if (typeof newKeyEpoch !== 'number' || !Number.isSafeInteger(newKeyEpoch) || newKeyEpoch < 2) {
     throw new ApiError(400, 'invalid_key_epoch', 'newKeyEpoch must be an integer >= 2.');
   }
+  const rotationToken =
+    body.rotationToken === undefined
+      ? undefined
+      : assertSha256Hex(body.rotationToken, 'rotationToken');
 
   const updated = await env.DB.prepare(
     `UPDATE groups
-     SET current_key_epoch = ?, updated_at = ?
+     SET current_key_epoch = ?,
+         updated_at = ?,
+         last_epoch_device_id = ?,
+         last_epoch_token = ?
      WHERE group_id = ? AND current_key_epoch = ?
      RETURNING current_key_epoch`
   )
-    .bind(newKeyEpoch, nowMs, authDevice.groupId, newKeyEpoch - 1)
+    .bind(
+      newKeyEpoch,
+      nowMs,
+      authDevice.deviceId,
+      rotationToken ?? null,
+      authDevice.groupId,
+      newKeyEpoch - 1
+    )
     .first<{ current_key_epoch: number }>();
 
   if (!updated) {
+    // L-new: Strictly bounded idempotent replay for lost responses.
+    // Never infer acceptance from current_key_epoch alone: require exact current epoch,
+    // exact authenticated caller deviceId, and constant-time matching rotationToken.
+    if (rotationToken !== undefined) {
+      const groupRow = await env.DB.prepare(
+        `SELECT current_key_epoch, last_epoch_device_id, last_epoch_token
+         FROM groups
+         WHERE group_id = ?`
+      )
+        .bind(authDevice.groupId)
+        .first<{
+          current_key_epoch: number;
+          last_epoch_device_id: string | null;
+          last_epoch_token: string | null;
+        }>();
+
+      if (
+        groupRow &&
+        groupRow.current_key_epoch === newKeyEpoch &&
+        groupRow.last_epoch_device_id === authDevice.deviceId &&
+        typeof groupRow.last_epoch_token === 'string' &&
+        timingSafeEqualStrings(groupRow.last_epoch_token, rotationToken)
+      ) {
+        await env.DB.prepare(
+          'UPDATE devices SET key_epoch_hint = ? WHERE device_id = ? AND group_id = ?'
+        )
+          .bind(newKeyEpoch, authDevice.deviceId, authDevice.groupId)
+          .run();
+
+        return jsonResponse(
+          {
+            groupId: authDevice.groupId,
+            currentKeyEpoch: newKeyEpoch,
+            idempotentReplay: true,
+            rotationToken,
+          },
+          200,
+          corsOrigin,
+          isHttps
+        );
+      }
+    }
+
     throw new ApiError(
       409,
       'invalid_key_epoch',
@@ -259,7 +317,12 @@ export async function handleAdvanceEpoch(
     .run();
 
   return jsonResponse(
-    { groupId: authDevice.groupId, currentKeyEpoch: updated.current_key_epoch },
+    {
+      groupId: authDevice.groupId,
+      currentKeyEpoch: updated.current_key_epoch,
+      idempotentReplay: false,
+      ...(rotationToken !== undefined ? { rotationToken } : {}),
+    },
     200,
     corsOrigin,
     isHttps

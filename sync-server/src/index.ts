@@ -11,6 +11,7 @@ import {
   handlePairClaim,
   handlePairInit,
   handlePairResult,
+  handlePairReveal,
   handlePairStatus,
 } from './handlers/pairing.ts';
 import { handleSyncAck, handleSyncPull, handleSyncPush } from './handlers/sync.ts';
@@ -25,6 +26,7 @@ import {
 import { assertSafeId } from './validation.ts';
 
 const PAIR_STATUS_RE = /^\/v1\/pair\/([^/]+)\/status$/;
+const PAIR_REVEAL_RE = /^\/v1\/pair\/([^/]+)\/reveal$/;
 const PAIR_APPROVE_RE = /^\/v1\/pair\/([^/]+)\/approve$/;
 const PAIR_CANCEL_RE = /^\/v1\/pair\/([^/]+)\/cancel$/;
 const PAIR_RESULT_RE = /^\/v1\/pair\/([^/]+)\/result$/;
@@ -65,7 +67,12 @@ export async function handleRelayRequest(
       if (method !== 'GET') {
         throw new ApiError(405, 'method_not_allowed', 'Only GET is allowed for /v1/health.');
       }
-      return jsonResponse({ ok: true, apiVersion: 1 }, 200, corsOrigin, isHttps);
+      return jsonResponse(
+        { ok: true, apiVersion: 1, pairingProtocolVersion: 2 },
+        200,
+        corsOrigin,
+        isHttps
+      );
     }
 
     if (pathname === '/v1/pair/init') {
@@ -92,6 +99,16 @@ export async function handleRelayRequest(
       }
       const pairingId = decodePathId(pairStatusMatch[1], 'pairingId');
       return await handlePairStatus(request, env, pathname, pairingId, corsOrigin, isHttps, nowMs);
+    }
+
+    const pairRevealMatch = PAIR_REVEAL_RE.exec(pathname);
+    if (pairRevealMatch) {
+      routePattern = '/v1/pair/:id/reveal';
+      if (method !== 'POST') {
+        throw new ApiError(405, 'method_not_allowed', 'Only POST is allowed for pairing reveal.');
+      }
+      const pairingId = decodePathId(pairRevealMatch[1], 'pairingId');
+      return await handlePairReveal(request, env, pathname, pairingId, corsOrigin, isHttps, nowMs);
     }
 
     const pairApproveMatch = PAIR_APPROVE_RE.exec(pathname);

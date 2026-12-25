@@ -1,6 +1,7 @@
 import {
   D1_IN_CHUNK_SIZE,
   MAX_CONTROL_BODY_BYTES,
+  MAX_FANOUT_STATEMENTS_PER_BATCH,
   MAX_GROUP_MAILBOX_BYTES,
   MAX_PULL_LIMIT,
   MAX_PUSH_BODY_BYTES,
@@ -93,26 +94,31 @@ export async function handleSyncPush(
     );
   }
 
-  // Check which packetIds already exist (idempotent re-delivery support).
-  const existingIds = new Set<string>();
+  // Check which packetIds already exist, scoped by sender_device_id so different senders
+  // reusing the same packetId are explicitly rejected rather than falsely acknowledged.
+  const existingSenderByPacketId = new Map<string, string>();
   for (const chunk of chunkArray(epochMatching.map((p) => p.packetId), D1_IN_CHUNK_SIZE)) {
     const placeholders = chunk.map(() => '?').join(', ');
     const found = await env.DB.prepare(
-      `SELECT packet_id FROM packets WHERE group_id = ? AND packet_id IN (${placeholders})`
+      `SELECT packet_id, sender_device_id FROM packets
+       WHERE group_id = ? AND packet_id IN (${placeholders})`
     )
       .bind(authDevice.groupId, ...chunk)
-      .all<{ packet_id: string }>();
+      .all<{ packet_id: string; sender_device_id: string }>();
     for (const row of found.results) {
-      existingIds.add(row.packet_id);
+      existingSenderByPacketId.set(row.packet_id, row.sender_device_id);
     }
   }
 
   const newPackets: ValidatedSyncPacket[] = [];
   for (const pkt of epochMatching) {
-    if (existingIds.has(pkt.packetId)) {
+    const existingSender = existingSenderByPacketId.get(pkt.packetId);
+    if (existingSender === undefined) {
+      newPackets.push(pkt);
+    } else if (existingSender === authDevice.deviceId) {
       acceptedOpIds.push(pkt.packetId);
     } else {
-      newPackets.push(pkt);
+      rejectedOpIds.push({ opId: pkt.packetId, reason: 'packet_id_conflict' });
     }
   }
 
@@ -175,49 +181,144 @@ export async function handleSyncPush(
   }
 
   const expiresAt = nowMs + PACKET_RETENTION_TTL_MS;
-  const statements: D1PreparedStatement[] = [];
+  const contendedPackets: ValidatedSyncPacket[] = [];
+  let insertedNewCount = 0;
 
-  for (const pkt of newPackets) {
-    statements.push(
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO packets (
-          group_id, packet_id, sender_device_id, device_seq, key_epoch,
-          iv, ciphertext, aad, byte_size, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        pkt.groupId,
-        pkt.packetId,
-        pkt.senderDeviceId,
-        pkt.deviceSeq,
-        pkt.keyEpoch,
-        pkt.iv,
-        pkt.ciphertext,
-        pkt.aad,
-        pkt.byteSize,
-        nowMs,
-        expiresAt
-      )
+  const buildPacketInsert = (pkt: ValidatedSyncPacket): D1PreparedStatement =>
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO packets (
+        group_id, packet_id, sender_device_id, device_seq, key_epoch,
+        iv, ciphertext, aad, byte_size, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      pkt.groupId,
+      pkt.packetId,
+      pkt.senderDeviceId,
+      pkt.deviceSeq,
+      pkt.keyEpoch,
+      pkt.iv,
+      pkt.ciphertext,
+      pkt.aad,
+      pkt.byteSize,
+      nowMs,
+      expiresAt
     );
-    for (const recipientId of recipientIds) {
-      statements.push(
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO packet_deliveries (
-            group_id, packet_id, recipient_device_id, created_at
-          ) VALUES (?, ?, ?, ?)`
-        ).bind(pkt.groupId, pkt.packetId, recipientId, nowMs)
-      );
+
+  const buildDeliveryInsert = (
+    pkt: ValidatedSyncPacket,
+    recipientId: string
+  ): D1PreparedStatement =>
+    // Only create delivery rows when the stored packet actually belongs to this sender.
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO packet_deliveries (
+        group_id, packet_id, recipient_device_id, created_at
+      )
+      SELECT ?, ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM packets
+        WHERE group_id = ? AND packet_id = ? AND sender_device_id = ?
+      )`
+    ).bind(
+      pkt.groupId,
+      pkt.packetId,
+      recipientId,
+      nowMs,
+      pkt.groupId,
+      pkt.packetId,
+      pkt.senderDeviceId
+    );
+
+  const flushAtomicFanoutBatch = async (
+    stmts: D1PreparedStatement[],
+    insertMeta: Array<{ pkt: ValidatedSyncPacket; stmtIdx: number }>
+  ): Promise<void> => {
+    if (stmts.length === 0) return;
+    const results = await env.DB.batch(stmts);
+    for (const { pkt, stmtIdx } of insertMeta) {
+      if ((results[stmtIdx]?.meta.changes ?? 0) === 1) {
+        acceptedOpIds.push(pkt.packetId);
+        insertedNewCount += 1;
+      } else {
+        contendedPackets.push(pkt);
+      }
     }
-    acceptedOpIds.push(pkt.packetId);
+  };
+
+  // Bound every db.batch() invocation to MAX_FANOUT_STATEMENTS_PER_BATCH statements.
+  // Each packet's INSERT + all its delivery rows commit atomically together in the same batch
+  // when (1 + recipientIds.length) fits in one batch; if a pre-existing oversized group ever
+  // exceeds that, insert the packet first and fan out deliveries in bounded chunks before ACKing.
+  const stmtsPerPacket = 1 + recipientIds.length;
+  if (stmtsPerPacket <= MAX_FANOUT_STATEMENTS_PER_BATCH) {
+    let currentBatch: D1PreparedStatement[] = [];
+    let currentInsertMeta: Array<{ pkt: ValidatedSyncPacket; stmtIdx: number }> = [];
+
+    for (const pkt of newPackets) {
+      if (
+        currentBatch.length > 0 &&
+        currentBatch.length + stmtsPerPacket > MAX_FANOUT_STATEMENTS_PER_BATCH
+      ) {
+        await flushAtomicFanoutBatch(currentBatch, currentInsertMeta);
+        currentBatch = [];
+        currentInsertMeta = [];
+      }
+      const stmtIdx = currentBatch.length;
+      currentBatch.push(buildPacketInsert(pkt));
+      currentInsertMeta.push({ pkt, stmtIdx });
+      for (const recipientId of recipientIds) {
+        currentBatch.push(buildDeliveryInsert(pkt, recipientId));
+      }
+    }
+
+    await flushAtomicFanoutBatch(currentBatch, currentInsertMeta);
+  } else {
+    for (const pkt of newPackets) {
+      const insertRes = await env.DB.batch([buildPacketInsert(pkt)]);
+      const inserted = (insertRes[0]?.meta.changes ?? 0) === 1;
+      if (!inserted) {
+        contendedPackets.push(pkt);
+        continue;
+      }
+      for (const recipientChunk of chunkArray(recipientIds, MAX_FANOUT_STATEMENTS_PER_BATCH)) {
+        await env.DB.batch(recipientChunk.map((recipientId) => buildDeliveryInsert(pkt, recipientId)));
+      }
+      // Only acknowledge after every recipient delivery chunk has committed.
+      acceptedOpIds.push(pkt.packetId);
+      insertedNewCount += 1;
+    }
   }
 
-  await env.DB.batch(statements);
+  // Resolve concurrent insert races by checking the actual persisted sender_device_id.
+  if (contendedPackets.length > 0) {
+    const contendedSenders = new Map<string, string>();
+    for (const chunk of chunkArray(contendedPackets.map((p) => p.packetId), D1_IN_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      const found = await env.DB.prepare(
+        `SELECT packet_id, sender_device_id FROM packets
+         WHERE group_id = ? AND packet_id IN (${placeholders})`
+      )
+        .bind(authDevice.groupId, ...chunk)
+        .all<{ packet_id: string; sender_device_id: string }>();
+      for (const row of found.results) {
+        contendedSenders.set(row.packet_id, row.sender_device_id);
+      }
+    }
+    for (const pkt of contendedPackets) {
+      const winnerSender = contendedSenders.get(pkt.packetId);
+      if (winnerSender === authDevice.deviceId) {
+        acceptedOpIds.push(pkt.packetId);
+      } else {
+        rejectedOpIds.push({ opId: pkt.packetId, reason: 'packet_id_conflict' });
+      }
+    }
+  }
 
   return jsonResponse(
     {
       acceptedOpIds,
       rejectedOpIds,
       currentKeyEpoch: authDevice.currentKeyEpoch,
-      deliveredTo: recipientIds.length,
+      deliveredTo: insertedNewCount > 0 ? recipientIds.length : 0,
     },
     200,
     corsOrigin,

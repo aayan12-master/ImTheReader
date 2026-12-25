@@ -1,8 +1,13 @@
 # Copy to `.dev.vars` for local `wrangler dev` only.
 # NEVER commit `.dev.vars` or real secrets.
-# Generate a strong random salt with:
+# Generate strong random secrets with:
 #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 RATE_LIMIT_SALT=replace-with-64-hex-random-secret
+# Optional dedicated HMAC key for D1 pairing lookup IDs (recommended >= 32 bytes).
+# If set (non-empty), MUST be at least 16 characters or the Worker fails closed (500).
+PAIRING_LOOKUP_SECRET=replace-with-distinct-64-hex-random-secret
+# Explicit opt-in environment name ("development" or "test" allows dev salt and HTTP).
+# Any other, missing, or misspelled value fails closed without valid secrets/HTTPS.
 ENVIRONMENT=development
 ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 ALLOW_INSECURE_HTTP=true

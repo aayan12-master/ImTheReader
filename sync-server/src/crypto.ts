@@ -163,6 +163,152 @@ export function canonicalizeJwk(jwk: PublicP256Jwk): string {
   });
 }
 
+function jwkCoordsObj(jwk: PublicP256Jwk): PublicP256Jwk {
+  return {
+    crv: 'P-256',
+    kty: 'EC',
+    x: jwk.x,
+    y: jwk.y,
+  };
+}
+
+export function canonicalizePairingCommitA(params: {
+  groupId: string;
+  initiatorDeviceId: string;
+  pubSignA: PublicP256Jwk;
+  idEcdhPubA: PublicP256Jwk;
+  ePubA: PublicP256Jwk;
+  nonceA: string;
+}): string {
+  return JSON.stringify({
+    ePubA: jwkCoordsObj(params.ePubA),
+    groupId: params.groupId,
+    idEcdhPubA: jwkCoordsObj(params.idEcdhPubA),
+    initiatorDeviceId: params.initiatorDeviceId,
+    nonceA: params.nonceA,
+    pubSignA: jwkCoordsObj(params.pubSignA),
+    purpose: 'pair_commit_a',
+    v: 2,
+  });
+}
+
+export function canonicalizePairingCommitB(params: {
+  claimerDeviceId: string;
+  pubSignB: PublicP256Jwk;
+  idEcdhPubB: PublicP256Jwk;
+  ePubB: PublicP256Jwk;
+  nonceB: string;
+}): string {
+  return JSON.stringify({
+    claimerDeviceId: params.claimerDeviceId,
+    ePubB: jwkCoordsObj(params.ePubB),
+    idEcdhPubB: jwkCoordsObj(params.idEcdhPubB),
+    nonceB: params.nonceB,
+    pubSignB: jwkCoordsObj(params.pubSignB),
+    purpose: 'pair_commit_b',
+    v: 2,
+  });
+}
+
+export function canonicalizePairingRevealAMessage(params: {
+  pairingId: string;
+  groupId: string;
+  initiatorDeviceId: string;
+  claimerDeviceId: string;
+  pubSignA: PublicP256Jwk;
+  pubSignB: PublicP256Jwk;
+  idEcdhPubA: PublicP256Jwk;
+  commitA: string;
+  commitB: string;
+  ePubA: PublicP256Jwk;
+  nonceA: string;
+}): string {
+  return JSON.stringify({
+    claimerDeviceId: params.claimerDeviceId,
+    commitA: params.commitA,
+    commitB: params.commitB,
+    ePubA: jwkCoordsObj(params.ePubA),
+    groupId: params.groupId,
+    idEcdhPubA: jwkCoordsObj(params.idEcdhPubA),
+    initiatorDeviceId: params.initiatorDeviceId,
+    nonceA: params.nonceA,
+    pairingId: params.pairingId,
+    pubSignA: jwkCoordsObj(params.pubSignA),
+    pubSignB: jwkCoordsObj(params.pubSignB),
+    purpose: 'pair_reveal_a',
+    v: 2,
+  });
+}
+
+export function canonicalizePairingTranscript(params: {
+  pairingId: string;
+  groupId: string;
+  initiatorDeviceId: string;
+  claimerDeviceId: string;
+  pubSignA: PublicP256Jwk;
+  pubSignB: PublicP256Jwk;
+  idEcdhPubA: PublicP256Jwk;
+  idEcdhPubB: PublicP256Jwk;
+  commitA: string;
+  commitB: string;
+  ePubA: PublicP256Jwk;
+  ePubB: PublicP256Jwk;
+  nonceA: string;
+  nonceB: string;
+}): string {
+  return JSON.stringify({
+    claimerDeviceId: params.claimerDeviceId,
+    commitA: params.commitA,
+    commitB: params.commitB,
+    ePubA: jwkCoordsObj(params.ePubA),
+    ePubB: jwkCoordsObj(params.ePubB),
+    groupId: params.groupId,
+    idEcdhPubA: jwkCoordsObj(params.idEcdhPubA),
+    idEcdhPubB: jwkCoordsObj(params.idEcdhPubB),
+    initiatorDeviceId: params.initiatorDeviceId,
+    nonceA: params.nonceA,
+    nonceB: params.nonceB,
+    pairingId: params.pairingId,
+    pubSignA: jwkCoordsObj(params.pubSignA),
+    pubSignB: jwkCoordsObj(params.pubSignB),
+    purpose: 'pair_transcript',
+    v: 2,
+  });
+}
+
+export async function verifyCanonicalSignature(params: {
+  publicJwk: PublicP256Jwk;
+  signatureBase64: unknown;
+  message: string;
+}): Promise<boolean> {
+  if (typeof params.signatureBase64 !== 'string') return false;
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = decodeBase64Strict(params.signatureBase64, 64);
+  } catch {
+    return false;
+  }
+  if (sigBytes.byteLength !== 64) return false;
+  let pubKey: CryptoKey;
+  try {
+    pubKey = await crypto.subtle.importKey(
+      'jwk',
+      params.publicJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+  } catch {
+    return false;
+  }
+  return crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    pubKey,
+    toArrayBuffer(sigBytes),
+    toArrayBuffer(encoder.encode(params.message))
+  );
+}
+
 export function canonicalizePacketAad(aad: {
   v: number;
   groupId: string;

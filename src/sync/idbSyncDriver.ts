@@ -22,10 +22,12 @@ import {
   getAllSyncConflicts,
   getAllSyncOutboxItems,
   getAllSyncPendingBooks,
+  getAppliedSyncOp,
   getPendingSyncOutboxItems,
   getSyncSnapshotForInitialEnqueue,
   getSyncState,
   markSyncOutboxStatus,
+  pruneAppliedSyncOpsBefore,
   putPairedDevice,
   putSyncConflict,
   resetStuckInFlightOutboxItems,
@@ -76,6 +78,8 @@ export interface SyncStoreDriver {
   getPendingBooks: () => Promise<SyncPendingBookRecord[]>;
   getConflicts: () => Promise<SyncConflictRecord[]>;
   putConflict: (conflict: SyncConflictRecord) => Promise<void>;
+  getAppliedOp?: (opId: string) => Promise<SyncAppliedOpRecord | undefined>;
+  pruneAppliedOpsBefore?: (cutoffMs: number, limit?: number) => Promise<number>;
   getLibrarySnapshot: () => Promise<{
     books: BookRecord[];
     bookmarks: Bookmark[];
@@ -119,6 +123,8 @@ export function createIdbSyncStoreDriver(): SyncStoreDriver {
     getPendingBooks: getAllSyncPendingBooks,
     getConflicts: getAllSyncConflicts,
     putConflict: putSyncConflict,
+    getAppliedOp: getAppliedSyncOp,
+    pruneAppliedOpsBefore: pruneAppliedSyncOpsBefore,
     getLibrarySnapshot: getSyncSnapshotForInitialEnqueue,
     runAtomicRemoteTx: runAtomicRemoteSyncTransaction,
     clearSyncData: clearSyncDataOnly,

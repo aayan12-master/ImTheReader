@@ -1,7 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { compareHlc, createHlcGenerator, formatHlc, parseHlc } from '../hlc';
 import {
+  areSameCanonicalPublicP256Jwks,
+  canonicalizePairingTranscript,
+  computeDeviceRosterDigest,
+  computePairingCommitA,
+  computePairingCommitB,
   computePairingLookupId,
+  computePairingTranscriptHash,
   decryptSyncPayload,
   derivePairingSasCode,
   derivePairingWrapKey,
@@ -9,11 +15,19 @@ import {
   generateDeviceIdentityKeys,
   generateEphemeralEcdhKeyPair,
   generatePairingCode,
+  generatePairingNonce,
   generateSyncGroupKey,
   normalizePairingCode,
+  sanitizePublicP256Jwk,
+  signCanonicalMessage,
+  signDeviceMetaPayload,
+  signDeviceRosterPayload,
   signSyncRequest,
   unwrapSyncKeyForEpochRotation,
   unwrapSyncKeyWithKey,
+  verifyCanonicalSignature,
+  verifyDeviceMetaSignature,
+  verifyDeviceRosterSignature,
   verifySyncRequestSignature,
   wrapSyncKeyForEpochRotation,
   wrapSyncKeyWithKey,
@@ -32,7 +46,12 @@ import {
   mergeReadingSession,
 } from '../merge';
 import { applyImTheReaderSchemaUpgrade } from '../../storage/db';
-import { SYNC_MAX_PACKET_BYTES, type SyncOperationPayload } from '../../types/sync';
+import {
+  PAIRING_PROTOCOL_VERSION,
+  SYNC_MAX_PACKET_BYTES,
+  type PairingTranscriptFields,
+  type SyncOperationPayload,
+} from '../../types/sync';
 import type { BookRecord, Bookmark, Highlight, ReadingSession } from '../../types';
 
 describe('Phase 2A — Hybrid Logical Clock (HLC)', () => {
@@ -59,54 +78,155 @@ describe('Phase 2A — Hybrid Logical Clock (HLC)', () => {
 });
 
 describe('Phase 2A — Web Crypto Pairing & E2EE Primitives', () => {
-  it('generates non-extractable identity private keys and valid Crockford pairing codes', async () => {
+  it('generates non-extractable identity private keys and valid 12-char CSPRNG Crockford pairing codes', async () => {
     const keys = await generateDeviceIdentityKeys();
     expect(keys.signPrivateKey.extractable).toBe(false);
     expect(keys.ecdhPrivateKey.extractable).toBe(false);
     expect(keys.signPublicJwk.kty).toBe('EC');
     expect(keys.ecdhPublicJwk.kty).toBe('EC');
 
+    const grvSpy = vi.spyOn(globalThis.crypto, 'getRandomValues');
+    const mathRandSpy = vi.spyOn(Math, 'random');
+    const codes = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      const code = generatePairingCode();
+      expect(code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
+      codes.add(code);
+    }
+    expect(codes.size).toBe(20);
+    expect(grvSpy).toHaveBeenCalledTimes(20);
+    expect(mathRandSpy).not.toHaveBeenCalled();
+    grvSpy.mockRestore();
+    mathRandSpy.mockRestore();
+
     const code = generatePairingCode();
-    expect(code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
-    const norm = normalizePairingCode(code.toLowerCase().replace('-', ' '));
-    expect(norm).toHaveLength(8);
+    const norm = normalizePairingCode(code.toLowerCase().replace(/-/g, ' '));
+    expect(norm).toHaveLength(12);
     expect(await computePairingLookupId(code)).toBe(await computePairingLookupId(norm));
+    expect(await computePairingLookupId(code)).toMatch(/^[0-9a-f]{64}$/);
+    // Visually ambiguous characters normalize cleanly (O->0, I/L->1)
+    expect(normalizePairingCode('oila-b234-5678')).toBe('011AB2345678');
+    // Legacy 8-char codes and short codes must be rejected
+    expect(() => normalizePairingCode('ABCD-EFGH')).toThrow();
     expect(() => normalizePairingCode('short')).toThrow();
+    expect(() => normalizePairingCode('ABCD-EFGH-IJKL-MNOP')).toThrow();
   });
 
-  it('completes ECDH pairing handshake with matching 6-digit SAS and rejects wrong code or tampered AAD', async () => {
+  it('completes v2 commit-before-reveal ECDH pairing with transcript-bound SAS and rejects tampered fields or wrong code', async () => {
     const code = generatePairingCode();
     const lookupId = await computePairingLookupId(code);
     const syncKey = await generateSyncGroupKey();
+    const idA = await generateDeviceIdentityKeys();
+    const idB = await generateDeviceIdentityKeys();
+    const idOther = await generateDeviceIdentityKeys();
     const ephA = await generateEphemeralEcdhKeyPair();
     const ephB = await generateEphemeralEcdhKeyPair();
+    const ephOther = await generateEphemeralEcdhKeyPair();
+    const nonceA = generatePairingNonce();
+    const nonceB = generatePairingNonce();
+    const nonceOther = generatePairingNonce();
+
+    const commitA = await computePairingCommitA({
+      groupId: 'grp-1',
+      initiatorDeviceId: 'dev-a',
+      pubSignA: idA.signPublicJwk,
+      idEcdhPubA: idA.ecdhPublicJwk,
+      ePubA: ephA.publicJwk,
+      nonceA,
+    });
+    const commitB = await computePairingCommitB({
+      claimerDeviceId: 'dev-b',
+      pubSignB: idB.signPublicJwk,
+      idEcdhPubB: idB.ecdhPublicJwk,
+      ePubB: ephB.publicJwk,
+      nonceB,
+    });
+    const transcript: PairingTranscriptFields = {
+      v: PAIRING_PROTOCOL_VERSION,
+      pairingId: 'pair-1',
+      groupId: 'grp-1',
+      initiatorDeviceId: 'dev-a',
+      claimerDeviceId: 'dev-b',
+      pubSignA: idA.signPublicJwk,
+      pubSignB: idB.signPublicJwk,
+      idEcdhPubA: idA.ecdhPublicJwk,
+      idEcdhPubB: idB.ecdhPublicJwk,
+      commitA,
+      commitB,
+      ePubA: ephA.publicJwk,
+      ePubB: ephB.publicJwk,
+      nonceA,
+      nonceB,
+    };
+    const transcriptHash = await computePairingTranscriptHash(transcript);
+    const sigB = await signCanonicalMessage({
+      privateKey: idB.signPrivateKey,
+      message: canonicalizePairingTranscript(transcript),
+    });
+    expect(
+      await verifyCanonicalSignature({
+        publicJwk: idB.signPublicJwk,
+        signatureBase64: sigB,
+        message: canonicalizePairingTranscript(transcript),
+      })
+    ).toBe(true);
 
     const sasA = await derivePairingSasCode({
       ephemeralPrivateKey: ephA.privateKey,
       peerEphemeralPubJwk: ephB.publicJwk,
-      initiatorPubJwk: ephA.publicJwk,
-      claimerPubJwk: ephB.publicJwk,
+      transcript,
     });
     const sasB = await derivePairingSasCode({
       ephemeralPrivateKey: ephB.privateKey,
       peerEphemeralPubJwk: ephA.publicJwk,
-      initiatorPubJwk: ephA.publicJwk,
-      claimerPubJwk: ephB.publicJwk,
+      transcript,
     });
     expect(sasA).toMatch(/^\d{6}$/);
     expect(sasA).toBe(sasB);
+
+    // Every security-critical field in the transcript must bind into transcriptHash & SAS
+    const mutations: Array<[string, PairingTranscriptFields]> = [
+      ['pairingId', { ...transcript, pairingId: 'pair-2' }],
+      ['groupId', { ...transcript, groupId: 'grp-2' }],
+      ['initiatorDeviceId', { ...transcript, initiatorDeviceId: 'dev-x' }],
+      ['claimerDeviceId', { ...transcript, claimerDeviceId: 'dev-y' }],
+      ['pubSignA', { ...transcript, pubSignA: idOther.signPublicJwk }],
+      ['pubSignB', { ...transcript, pubSignB: idOther.signPublicJwk }],
+      ['idEcdhPubA', { ...transcript, idEcdhPubA: idOther.ecdhPublicJwk }],
+      ['idEcdhPubB', { ...transcript, idEcdhPubB: idOther.ecdhPublicJwk }],
+      ['commitA', { ...transcript, commitA: '0'.repeat(64) }],
+      ['commitB', { ...transcript, commitB: 'f'.repeat(64) }],
+      ['ePubA', { ...transcript, ePubA: ephOther.publicJwk }],
+      ['ePubB', { ...transcript, ePubB: ephOther.publicJwk }],
+      ['nonceA', { ...transcript, nonceA: nonceOther }],
+      ['nonceB', { ...transcript, nonceB: nonceOther }],
+    ];
+    for (const [label, mutated] of mutations) {
+      const mutHash = await computePairingTranscriptHash(mutated);
+      expect(mutHash, `transcriptHash mutation ${label}`).not.toBe(transcriptHash);
+      expect(
+        await verifyCanonicalSignature({
+          publicJwk: idB.signPublicJwk,
+          signatureBase64: sigB,
+          message: canonicalizePairingTranscript(mutated),
+        }),
+        `signature mutation ${label}`
+      ).toBe(false);
+    }
 
     const wrapA = await derivePairingWrapKey({
       ephemeralPrivateKey: ephA.privateKey,
       peerEphemeralPubJwk: ephB.publicJwk,
       rawCode: code,
       lookupId,
+      transcriptHash,
     });
     const wrapB = await derivePairingWrapKey({
       ephemeralPrivateKey: ephB.privateKey,
       peerEphemeralPubJwk: ephA.publicJwk,
       rawCode: code,
       lookupId,
+      transcriptHash,
     });
 
     const bundle = await wrapSyncKeyWithKey({
@@ -117,7 +237,10 @@ describe('Phase 2A — Web Crypto Pairing & E2EE Primitives', () => {
       fromDeviceId: 'dev-a',
       toDeviceId: 'dev-b',
       keyEpoch: 1,
+      version: PAIRING_PROTOCOL_VERSION,
+      transcriptHash,
     });
+    expect(bundle.v).toBe(PAIRING_PROTOCOL_VERSION);
 
     const unwrapped = await unwrapSyncKeyWithKey({
       bundle,
@@ -127,6 +250,8 @@ describe('Phase 2A — Web Crypto Pairing & E2EE Primitives', () => {
       expectedFromDeviceId: 'dev-a',
       expectedToDeviceId: 'dev-b',
       expectedKeyEpoch: 1,
+      expectedVersion: PAIRING_PROTOCOL_VERSION,
+      expectedTranscriptHash: transcriptHash,
     });
 
     // Ensure unwrapped key decrypts data encrypted by original syncKey
@@ -158,8 +283,9 @@ describe('Phase 2A — Web Crypto Pairing & E2EE Primitives', () => {
     const wrongWrap = await derivePairingWrapKey({
       ephemeralPrivateKey: ephB.privateKey,
       peerEphemeralPubJwk: ephA.publicJwk,
-      rawCode: '0000-0000',
+      rawCode: '0000-0000-0000',
       lookupId,
+      transcriptHash,
     });
     await expect(
       unwrapSyncKeyWithKey({
@@ -170,8 +296,154 @@ describe('Phase 2A — Web Crypto Pairing & E2EE Primitives', () => {
         expectedFromDeviceId: 'dev-a',
         expectedToDeviceId: 'dev-b',
         expectedKeyEpoch: 1,
+        expectedVersion: PAIRING_PROTOCOL_VERSION,
+        expectedTranscriptHash: transcriptHash,
       })
     ).rejects.toThrow();
+
+    // Wrong transcriptHash or downgraded version cannot unwrap
+    await expect(
+      unwrapSyncKeyWithKey({
+        bundle,
+        wrapKey: wrapB,
+        expectedPurpose: 'pair_wrap',
+        expectedContextId: 'pair-1',
+        expectedFromDeviceId: 'dev-a',
+        expectedToDeviceId: 'dev-b',
+        expectedKeyEpoch: 1,
+        expectedVersion: PAIRING_PROTOCOL_VERSION,
+        expectedTranscriptHash: 'a'.repeat(64),
+      })
+    ).rejects.toThrow();
+    await expect(
+      unwrapSyncKeyWithKey({
+        bundle,
+        wrapKey: wrapB,
+        expectedPurpose: 'pair_wrap',
+        expectedContextId: 'pair-1',
+        expectedFromDeviceId: 'dev-a',
+        expectedToDeviceId: 'dev-b',
+        expectedKeyEpoch: 1,
+        expectedVersion: 1,
+        expectedTranscriptHash: transcriptHash,
+      })
+    ).rejects.toThrow();
+
+    expect(
+      await decryptSyncPayload({
+        packet,
+        syncKey,
+        expectedGroupId: 'grp-1',
+      })
+    ).toEqual(payload);
+
+    // F1: device_meta & device_roster canonical signing, key sanitization, and tamper rejection
+    expect(sanitizePublicP256Jwk({ ...idA.signPublicJwk, d: 'priv' })).toBeNull();
+    expect(sanitizePublicP256Jwk({ ...idA.signPublicJwk, key_ops: ['sign'] })).toBeNull();
+    expect(
+      areSameCanonicalPublicP256Jwks(idA.signPublicJwk, {
+        ...idA.signPublicJwk,
+        ext: true,
+        key_ops: ['verify'],
+      })
+    ).toBe(true);
+    expect(areSameCanonicalPublicP256Jwks(idA.signPublicJwk, idOther.signPublicJwk)).toBe(false);
+
+    const roster = [
+      {
+        deviceId: 'dev-b',
+        name: 'Phone B',
+        identitySignPubJwk: idB.signPublicJwk,
+        identityEcdhPubJwk: idB.ecdhPublicJwk,
+      },
+      {
+        deviceId: 'dev-a',
+        name: 'Laptop A',
+        identitySignPubJwk: idA.signPublicJwk,
+        identityEcdhPubJwk: idA.ecdhPublicJwk,
+      },
+    ];
+    const rosterSig = await signDeviceRosterPayload({
+      privateKey: idA.signPrivateKey,
+      fields: {
+        groupId: 'grp-1',
+        issuerDeviceId: 'dev-a',
+        roster,
+        rosterTimestampMs: 1700000000000,
+        rosterNonce: 'roster-nonce-1',
+      },
+    });
+    expect(
+      await verifyDeviceRosterSignature({
+        publicJwk: idA.signPublicJwk,
+        signatureBase64: rosterSig,
+        fields: {
+          groupId: 'grp-1',
+          issuerDeviceId: 'dev-a',
+          roster: [...roster].reverse(),
+          rosterTimestampMs: 1700000000000,
+          rosterNonce: 'roster-nonce-1',
+        },
+      })
+    ).toBe(true);
+    expect(
+      await verifyDeviceRosterSignature({
+        publicJwk: idA.signPublicJwk,
+        signatureBase64: rosterSig,
+        fields: {
+          groupId: 'grp-1',
+          issuerDeviceId: 'dev-a',
+          roster: [roster[0], { ...roster[1], identityEcdhPubJwk: idOther.ecdhPublicJwk }],
+          rosterTimestampMs: 1700000000000,
+          rosterNonce: 'roster-nonce-1',
+        },
+      })
+    ).toBe(false);
+
+    const rosterDigest = await computeDeviceRosterDigest({
+      groupId: 'grp-1',
+      issuerDeviceId: 'dev-a',
+      roster,
+      rosterTimestampMs: 1700000000000,
+      rosterNonce: 'roster-nonce-1',
+      rosterSig,
+    });
+    const metaFields = {
+      groupId: 'grp-1',
+      senderDeviceId: 'dev-a',
+      opId: 'op-meta-1',
+      deviceSeq: 1,
+      hlc: formatHlc(1700000000000, 1, 'dev-a'),
+      name: 'Laptop A',
+      identitySignPubJwk: idA.signPublicJwk,
+      identityEcdhPubJwk: idA.ecdhPublicJwk,
+      rosterDigest,
+    };
+    const metaSig = await signDeviceMetaPayload({
+      privateKey: idA.signPrivateKey,
+      fields: metaFields,
+    });
+    expect(
+      await verifyDeviceMetaSignature({
+        publicJwk: idA.signPublicJwk,
+        signatureBase64: metaSig,
+        fields: metaFields,
+      })
+    ).toBe(true);
+    expect(
+      await verifyDeviceMetaSignature({
+        publicJwk: idA.signPublicJwk,
+        signatureBase64: metaSig,
+        fields: { ...metaFields, identityEcdhPubJwk: idOther.ecdhPublicJwk },
+      })
+    ).toBe(false);
+    expect(
+      await verifyDeviceMetaSignature({
+        publicJwk: idA.signPublicJwk,
+        signatureBase64: metaSig,
+        fields: { ...metaFields, rosterDigest: '0'.repeat(64) },
+      })
+    ).toBe(false);
 
     // Tampered AAD or groupId rejected
     await expect(

@@ -1,22 +1,31 @@
 import {
   MAX_CONTROL_BODY_BYTES,
+  MAX_DEVICES_PER_GROUP,
   PAIR_CLAIM_IP_LIMIT,
   PAIR_INIT_IP_LIMIT,
   PAIR_MAX_ACTIVE_PER_GROUP,
   PAIR_MAX_ATTEMPTS,
+  PAIRING_PROTOCOL_VERSION,
   type Env,
 } from '../env.ts';
 import {
   authenticateMemberDevice,
   authenticateSelfSignedRequest,
+  derivePairingStorageLookupId,
   enforceDistributedIpRateLimit,
   enforceEdgeRateLimit,
   extractAuthHeaders,
 } from '../auth.ts';
 import {
   canonicalizeJwk,
+  canonicalizePairingCommitA,
+  canonicalizePairingCommitB,
+  canonicalizePairingRevealAMessage,
+  canonicalizePairingTranscript,
+  sha256Hex,
   timingSafeEqualStrings,
   validatePublicP256Jwk,
+  verifyCanonicalSignature,
   type PublicP256Jwk,
 } from '../crypto.ts';
 import {
@@ -28,7 +37,9 @@ import {
 } from '../http.ts';
 import {
   assertLookupId,
+  assertPairingNonce,
   assertSafeId,
+  assertSha256Hex,
   clampPairTtlMs,
   validateEncDeviceInfo,
   validateRosterSig,
@@ -54,15 +65,81 @@ interface PairingRow {
   expires_at: number;
 }
 
+interface StoredRevealA {
+  v: 2;
+  ePubA: PublicP256Jwk;
+  idEcdhPubA: PublicP256Jwk;
+  nonceA: string;
+  sigA: string;
+}
+
+interface StoredRevealB {
+  v: 2;
+  ePubB: PublicP256Jwk;
+  idEcdhPubB: PublicP256Jwk;
+  nonceB: string;
+  sigB: string;
+}
+
+interface StoredInitiatorSlotV2 {
+  v: 2;
+  commitA: string;
+  revealA?: StoredRevealA;
+}
+
+interface StoredClaimerSlotV2 {
+  v: 2;
+  commitB: string;
+  revealB?: StoredRevealB;
+}
+
+function parseInitiatorSlotV2(raw: string): StoredInitiatorSlotV2 {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ApiError(409, 'pairing_incompatible', 'Legacy pairing session cannot be used with protocol v2.');
+  }
+  const obj = parsed as Partial<StoredInitiatorSlotV2> | null;
+  if (!obj || obj.v !== PAIRING_PROTOCOL_VERSION || typeof obj.commitA !== 'string') {
+    throw new ApiError(409, 'pairing_incompatible', 'Legacy pairing session cannot be used with protocol v2.');
+  }
+  return obj as StoredInitiatorSlotV2;
+}
+
+function parseClaimerSlotV2(raw: string): StoredClaimerSlotV2 {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ApiError(409, 'pairing_incompatible', 'Legacy pairing session cannot be used with protocol v2.');
+  }
+  const obj = parsed as Partial<StoredClaimerSlotV2> | null;
+  if (!obj || obj.v !== PAIRING_PROTOCOL_VERSION || typeof obj.commitB !== 'string') {
+    throw new ApiError(409, 'pairing_incompatible', 'Legacy pairing session cannot be used with protocol v2.');
+  }
+  return obj as StoredClaimerSlotV2;
+}
+
+function assertPairingVersionV2(value: unknown): void {
+  if (value !== PAIRING_PROTOCOL_VERSION) {
+    throw new ApiError(
+      400,
+      'unsupported_pairing_version',
+      'Pairing protocol v2 (commit-before-reveal) is required.'
+    );
+  }
+}
+
 async function incrementClaimAttemptsByLookup(
   env: Env,
-  lookupId: string,
+  storageLookupId: string,
   nowMs: number
 ): Promise<void> {
   await env.DB.prepare(
     'UPDATE pairings SET attempts = attempts + 1 WHERE lookup_id = ? AND expires_at > ?'
   )
-    .bind(lookupId, nowMs)
+    .bind(storageLookupId, nowMs)
     .run();
 }
 
@@ -79,12 +156,18 @@ export async function handlePairInit(
   const rawBody = await readBodyTextWithLimit(request, MAX_CONTROL_BODY_BYTES);
   const body = parseJsonObject(rawBody);
 
-  const lookupId = assertLookupId(body.lookupId);
+  assertPairingVersionV2(body.v);
+  const clientLookupId = assertLookupId(body.lookupId);
+  const storageLookupId = await derivePairingStorageLookupId(clientLookupId, env);
   const groupId = assertSafeId(body.groupId, 'groupId');
-  const ePubA = await validatePublicP256Jwk(body.ePubA, 'ecdh', 'ePubA');
+  const commitA = assertSha256Hex(body.commitA, 'commitA');
   const ttlMs = clampPairTtlMs(body.ttlMs);
   const expiresAt = nowMs + ttlMs;
   const pairingId = `pair-${crypto.randomUUID()}`;
+  const initSlotJson = JSON.stringify({
+    v: PAIRING_PROTOCOL_VERSION,
+    commitA,
+  } satisfies StoredInitiatorSlotV2);
 
   const existingGroup = await env.DB.prepare(
     'SELECT group_id, current_key_epoch FROM groups WHERE group_id = ?'
@@ -113,14 +196,69 @@ export async function handlePairInit(
       pubSignToStore = provided;
     }
 
-    const activeCount = await env.DB.prepare(
-      `SELECT COUNT(*) AS cnt FROM pairings
-       WHERE group_id = ? AND status IN ('waiting', 'claimed') AND expires_at > ?`
-    )
-      .bind(groupId, nowMs)
-      .first<{ cnt: number }>();
+    // Cross-PoP rate limit for existing-group pairing creation (M5)
+    await enforceDistributedIpRateLimit({
+      request,
+      env,
+      bucket: 'pair_init_existing',
+      limit: PAIR_INIT_IP_LIMIT * 2,
+      nowMs,
+    });
 
-    if ((activeCount?.cnt ?? 0) >= PAIR_MAX_ACTIVE_PER_GROUP) {
+    // Atomic device-cap AND active-pairing-slot enforcement in a single INSERT (F5)
+    let insertRes;
+    try {
+      insertRes = await env.DB.prepare(
+        `INSERT INTO pairings (
+          pairing_id, lookup_id, group_id, initiator_device_id,
+          initiator_e_pub_jwk, initiator_pub_sign_jwk, status, attempts,
+          created_at, expires_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, 'waiting', 0, ?, ?
+        WHERE (
+          SELECT COUNT(*) FROM devices
+          WHERE group_id = ? AND revoked_at IS NULL
+        ) < ?
+        AND (
+          SELECT COUNT(*) FROM pairings
+          WHERE group_id = ? AND status IN ('waiting', 'claimed') AND expires_at > ?
+        ) < ?`
+      )
+        .bind(
+          pairingId,
+          storageLookupId,
+          groupId,
+          authDevice.deviceId,
+          initSlotJson,
+          JSON.stringify(pubSignToStore),
+          nowMs,
+          expiresAt,
+          groupId,
+          MAX_DEVICES_PER_GROUP,
+          groupId,
+          nowMs,
+          PAIR_MAX_ACTIVE_PER_GROUP
+        )
+        .run();
+    } catch {
+      throw new ApiError(409, 'pairing_conflict', 'Pairing slot collision — generate a new code.');
+    }
+
+    if ((insertRes.meta.changes ?? 0) !== 1) {
+      const activeDeviceCount = await env.DB.prepare(
+        'SELECT COUNT(*) AS cnt FROM devices WHERE group_id = ? AND revoked_at IS NULL'
+      )
+        .bind(groupId)
+        .first<{ cnt: number }>();
+
+      if ((activeDeviceCount?.cnt ?? 0) >= MAX_DEVICES_PER_GROUP) {
+        throw new ApiError(
+          409,
+          'max_devices_reached',
+          `This sync group has reached the maximum of ${MAX_DEVICES_PER_GROUP} active devices.`
+        );
+      }
+
       throw new ApiError(
         429,
         'too_many_active_pairings',
@@ -128,31 +266,9 @@ export async function handlePairInit(
       );
     }
 
-    try {
-      await env.DB.prepare(
-        `INSERT INTO pairings (
-          pairing_id, lookup_id, group_id, initiator_device_id,
-          initiator_e_pub_jwk, initiator_pub_sign_jwk, status, attempts,
-          created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'waiting', 0, ?, ?)`
-      )
-        .bind(
-          pairingId,
-          lookupId,
-          groupId,
-          authDevice.deviceId,
-          JSON.stringify(ePubA),
-          JSON.stringify(pubSignToStore),
-          nowMs,
-          expiresAt
-        )
-        .run();
-    } catch {
-      throw new ApiError(409, 'pairing_conflict', 'Pairing slot collision — generate a new code.');
-    }
-
     return jsonResponse(
       {
+        v: PAIRING_PROTOCOL_VERSION,
         pairingId,
         groupId,
         expiresAt,
@@ -215,10 +331,10 @@ export async function handlePairInit(
         ) VALUES (?, ?, ?, ?, ?, ?, 'waiting', 0, ?, ?)`
       ).bind(
         pairingId,
-        lookupId,
+        storageLookupId,
         groupId,
         headers.deviceId,
-        JSON.stringify(ePubA),
+        initSlotJson,
         JSON.stringify(pubSignA),
         nowMs,
         expiresAt
@@ -234,6 +350,7 @@ export async function handlePairInit(
 
   return jsonResponse(
     {
+      v: PAIRING_PROTOCOL_VERSION,
       pairingId,
       groupId,
       expiresAt,
@@ -267,10 +384,16 @@ export async function handlePairClaim(
   const rawBody = await readBodyTextWithLimit(request, MAX_CONTROL_BODY_BYTES);
   const body = parseJsonObject(rawBody);
 
-  const lookupId = assertLookupId(body.lookupId);
-  const ePubB = await validatePublicP256Jwk(body.ePubB, 'ecdh', 'ePubB');
+  assertPairingVersionV2(body.v);
+  const clientLookupId = assertLookupId(body.lookupId);
+  const storageLookupId = await derivePairingStorageLookupId(clientLookupId, env);
+  const commitB = assertSha256Hex(body.commitB, 'commitB');
   const pubSignB = await validatePublicP256Jwk(body.pubSignB, 'sign', 'pubSignB');
   const encDeviceInfoB = validateEncDeviceInfo(body.encDeviceInfoB);
+  const claimSlotJson = JSON.stringify({
+    v: PAIRING_PROTOCOL_VERSION,
+    commitB,
+  } satisfies StoredClaimerSlotV2);
 
   const authHeaders = await authenticateSelfSignedRequest({
     request,
@@ -281,7 +404,7 @@ export async function handlePairClaim(
     nonceNamespace: 'claim',
     nowMs,
     onInvalidSignature: async () => {
-      await incrementClaimAttemptsByLookup(env, lookupId, nowMs);
+      await incrementClaimAttemptsByLookup(env, storageLookupId, nowMs);
     },
   });
 
@@ -299,7 +422,25 @@ export async function handlePairClaim(
     );
   }
 
-  // Single atomic conditional transition ensures a pairing code can be claimed strictly once.
+  // Validate legacy v1 slot incompatibility BEFORE mutating status to 'claimed' (F12).
+  const preCheck = await env.DB.prepare(
+    `SELECT initiator_e_pub_jwk, status, expires_at, attempts
+     FROM pairings WHERE lookup_id = ?`
+  )
+    .bind(storageLookupId)
+    .first<{
+      initiator_e_pub_jwk: string;
+      status: string;
+      expires_at: number;
+      attempts: number;
+    }>();
+
+  if (preCheck && preCheck.status === 'waiting' && preCheck.expires_at > nowMs && preCheck.attempts < PAIR_MAX_ATTEMPTS) {
+    parseInitiatorSlotV2(preCheck.initiator_e_pub_jwk);
+  }
+
+  // Atomic single-claim transition: both commitA and commitB are now locked before any ephemeral key reveal.
+  // Re-binds initiator_e_pub_jwk when preCheck succeeded so a concurrent swap cannot mutate an incompatible row.
   const claimed = await env.DB.prepare(
     `UPDATE pairings
      SET status = 'claimed',
@@ -312,19 +453,24 @@ export async function handlePairClaim(
        AND status = 'waiting'
        AND expires_at > ?
        AND attempts < ?
-     RETURNING pairing_id, initiator_e_pub_jwk, initiator_pub_sign_jwk, expires_at`
+       AND (? IS NULL OR initiator_e_pub_jwk = ?)
+     RETURNING pairing_id, group_id, initiator_device_id, initiator_e_pub_jwk, initiator_pub_sign_jwk, expires_at`
   )
     .bind(
       authHeaders.deviceId,
-      JSON.stringify(ePubB),
+      claimSlotJson,
       JSON.stringify(pubSignB),
       encDeviceInfoB,
-      lookupId,
+      storageLookupId,
       nowMs,
-      PAIR_MAX_ATTEMPTS
+      PAIR_MAX_ATTEMPTS,
+      preCheck ? preCheck.initiator_e_pub_jwk : null,
+      preCheck ? preCheck.initiator_e_pub_jwk : null
     )
     .first<{
       pairing_id: string;
+      group_id: string;
+      initiator_device_id: string;
       initiator_e_pub_jwk: string;
       initiator_pub_sign_jwk: string;
       expires_at: number;
@@ -334,17 +480,17 @@ export async function handlePairClaim(
     const existing = await env.DB.prepare(
       'SELECT status, attempts, expires_at FROM pairings WHERE lookup_id = ?'
     )
-      .bind(lookupId)
+      .bind(storageLookupId)
       .first<{ status: string; attempts: number; expires_at: number }>();
 
     if (!existing) {
       throw new ApiError(404, 'pairing_not_found', 'Pairing code was not found.');
     }
     if (existing.expires_at <= nowMs) {
-      await env.DB.prepare('DELETE FROM pairings WHERE lookup_id = ?').bind(lookupId).run();
+      await env.DB.prepare('DELETE FROM pairings WHERE lookup_id = ?').bind(storageLookupId).run();
       throw new ApiError(410, 'pairing_expired', 'Pairing code has expired.');
     }
-    await incrementClaimAttemptsByLookup(env, lookupId, nowMs);
+    await incrementClaimAttemptsByLookup(env, storageLookupId, nowMs);
     if (existing.attempts + 1 >= PAIR_MAX_ATTEMPTS) {
       throw new ApiError(
         429,
@@ -359,10 +505,15 @@ export async function handlePairClaim(
     );
   }
 
+  const initSlot = parseInitiatorSlotV2(claimed.initiator_e_pub_jwk);
+
   return jsonResponse(
     {
+      v: PAIRING_PROTOCOL_VERSION,
       pairingId: claimed.pairing_id,
-      ePubA: JSON.parse(claimed.initiator_e_pub_jwk) as PublicP256Jwk,
+      groupId: claimed.group_id,
+      initiatorDeviceId: claimed.initiator_device_id,
+      commitA: initSlot.commitA,
       pubSignA: JSON.parse(claimed.initiator_pub_sign_jwk) as PublicP256Jwk,
       expiresAt: claimed.expires_at,
     },
@@ -400,7 +551,12 @@ export async function handlePairStatus(
 
   if (row.expires_at <= nowMs) {
     return jsonResponse(
-      { pairingId: row.pairing_id, status: 'expired', expiresAt: row.expires_at },
+      {
+        v: PAIRING_PROTOCOL_VERSION,
+        pairingId: row.pairing_id,
+        status: 'expired',
+        expiresAt: row.expires_at,
+      },
       200,
       corsOrigin,
       isHttps
@@ -409,27 +565,289 @@ export async function handlePairStatus(
 
   if (row.status === 'waiting') {
     return jsonResponse(
-      { pairingId: row.pairing_id, status: 'waiting', expiresAt: row.expires_at },
+      {
+        v: PAIRING_PROTOCOL_VERSION,
+        pairingId: row.pairing_id,
+        status: 'waiting',
+        expiresAt: row.expires_at,
+      },
       200,
       corsOrigin,
       isHttps
     );
   }
 
+  const initSlot = parseInitiatorSlotV2(row.initiator_e_pub_jwk);
+  const claimSlot = row.claimer_e_pub_jwk ? parseClaimerSlotV2(row.claimer_e_pub_jwk) : null;
+
   return jsonResponse(
     {
+      v: PAIRING_PROTOCOL_VERSION,
       pairingId: row.pairing_id,
       status: row.status,
       expiresAt: row.expires_at,
       claimerDeviceId: row.claimer_device_id,
-      ePubB: row.claimer_e_pub_jwk
-        ? (JSON.parse(row.claimer_e_pub_jwk) as PublicP256Jwk)
-        : null,
       pubSignB: row.claimer_pub_sign_jwk
         ? (JSON.parse(row.claimer_pub_sign_jwk) as PublicP256Jwk)
         : null,
+      commitB: claimSlot?.commitB ?? null,
+      revealA: initSlot.revealA ?? null,
+      revealB: claimSlot?.revealB ?? null,
       encDeviceInfoB: row.enc_device_info,
     },
+    200,
+    corsOrigin,
+    isHttps
+  );
+}
+
+/**
+ * Strict commit-before-reveal endpoint:
+ * - Initiator reveals (ePubA, nonceA, sigA) once `status === 'claimed'` (after commitB is locked).
+ * - Claimer reveals (ePubB, nonceB, sigB) only after revealA is stored.
+ * Optimistic CAS ensures neither commitment nor reveal can be substituted or replayed.
+ */
+export async function handlePairReveal(
+  request: Request,
+  env: Env,
+  pathname: string,
+  pairingId: string,
+  corsOrigin: string | null,
+  isHttps: boolean,
+  nowMs: number
+): Promise<Response> {
+  await enforceEdgeRateLimit(request, env, 'pair');
+  assertJsonContentType(request);
+  const rawBody = await readBodyTextWithLimit(request, MAX_CONTROL_BODY_BYTES);
+  const body = parseJsonObject(rawBody);
+
+  assertPairingVersionV2(body.v);
+  const role = body.role;
+  if (role !== 'initiator' && role !== 'claimer') {
+    throw new ApiError(400, 'invalid_role', 'role must be "initiator" or "claimer".');
+  }
+
+  const row = await env.DB.prepare('SELECT * FROM pairings WHERE pairing_id = ?')
+    .bind(pairingId)
+    .first<PairingRow>();
+
+  if (!row) {
+    throw new ApiError(404, 'pairing_not_found', 'Pairing session not found.');
+  }
+  if (row.expires_at <= nowMs) {
+    await env.DB.prepare('DELETE FROM pairings WHERE pairing_id = ?').bind(pairingId).run();
+    throw new ApiError(410, 'pairing_expired', 'Pairing session has expired.');
+  }
+  if (row.status !== 'claimed' || !row.claimer_device_id || !row.claimer_pub_sign_jwk || !row.claimer_e_pub_jwk) {
+    throw new ApiError(409, 'pairing_not_ready', 'Pairing session is not ready for reveal.');
+  }
+
+  const initSlot = parseInitiatorSlotV2(row.initiator_e_pub_jwk);
+  const claimSlot = parseClaimerSlotV2(row.claimer_e_pub_jwk);
+  const pubSignA = await validatePublicP256Jwk(
+    JSON.parse(row.initiator_pub_sign_jwk) as unknown,
+    'sign',
+    'stored pubSignA'
+  );
+  const pubSignB = await validatePublicP256Jwk(
+    JSON.parse(row.claimer_pub_sign_jwk) as unknown,
+    'sign',
+    'stored pubSignB'
+  );
+
+  if (role === 'initiator') {
+    const authDevice = await authenticateMemberDevice({
+      request,
+      env,
+      pathname,
+      rawBody,
+      nowMs,
+    });
+    if (authDevice.groupId !== row.group_id || authDevice.deviceId !== row.initiator_device_id) {
+      throw new ApiError(404, 'pairing_not_found', 'Pairing session not found.');
+    }
+    if (initSlot.revealA) {
+      throw new ApiError(409, 'reveal_already_submitted', 'Initiator reveal was already submitted.');
+    }
+
+    const ePubA = await validatePublicP256Jwk(body.ePubA, 'ecdh', 'ePubA');
+    const idEcdhPubA = await validatePublicP256Jwk(body.idEcdhPubA, 'ecdh', 'idEcdhPubA');
+    if (timingSafeEqualStrings(canonicalizeJwk(idEcdhPubA), canonicalizeJwk(ePubA))) {
+      throw new ApiError(
+        400,
+        'invalid_jwk',
+        'idEcdhPubA must be distinct from the ephemeral pairing key ePubA.'
+      );
+    }
+    const nonceA = assertPairingNonce(body.nonceA, 'nonceA');
+    const computedCommitA = await sha256Hex(
+      canonicalizePairingCommitA({
+        groupId: row.group_id,
+        initiatorDeviceId: row.initiator_device_id,
+        pubSignA,
+        idEcdhPubA,
+        ePubA,
+        nonceA,
+      })
+    );
+    if (!timingSafeEqualStrings(computedCommitA, initSlot.commitA)) {
+      throw new ApiError(400, 'commitment_mismatch', 'Initiator reveal does not match commitA.');
+    }
+
+    const revealMsg = canonicalizePairingRevealAMessage({
+      pairingId: row.pairing_id,
+      groupId: row.group_id,
+      initiatorDeviceId: row.initiator_device_id,
+      claimerDeviceId: row.claimer_device_id,
+      pubSignA,
+      pubSignB,
+      idEcdhPubA,
+      commitA: initSlot.commitA,
+      commitB: claimSlot.commitB,
+      ePubA,
+      nonceA,
+    });
+    const sigOk = await verifyCanonicalSignature({
+      publicJwk: pubSignA,
+      signatureBase64: body.sigA,
+      message: revealMsg,
+    });
+    if (!sigOk) {
+      throw new ApiError(401, 'invalid_signature', 'Initiator reveal signature verification failed.');
+    }
+
+    const nextSlotJson = JSON.stringify({
+      v: PAIRING_PROTOCOL_VERSION,
+      commitA: initSlot.commitA,
+      revealA: {
+        v: PAIRING_PROTOCOL_VERSION,
+        ePubA,
+        idEcdhPubA,
+        nonceA,
+        sigA: String(body.sigA),
+      },
+    } satisfies StoredInitiatorSlotV2);
+
+    const updated = await env.DB.prepare(
+      `UPDATE pairings
+       SET initiator_e_pub_jwk = ?
+       WHERE pairing_id = ?
+         AND status = 'claimed'
+         AND expires_at > ?
+         AND initiator_e_pub_jwk = ?`
+    )
+      .bind(nextSlotJson, pairingId, nowMs, row.initiator_e_pub_jwk)
+      .run();
+
+    if (updated.meta.changes !== 1) {
+      throw new ApiError(409, 'reveal_conflict', 'Initiator reveal conflicted with another request.');
+    }
+
+    return jsonResponse(
+      { v: PAIRING_PROTOCOL_VERSION, pairingId, role: 'initiator', accepted: true },
+      200,
+      corsOrigin,
+      isHttps
+    );
+  }
+
+  // role === 'claimer'
+  const headers = await authenticateSelfSignedRequest({
+    request,
+    env,
+    pathname,
+    rawBody,
+    publicJwk: pubSignB,
+    nonceNamespace: 'reveal',
+    nowMs,
+  });
+  if (headers.deviceId !== row.claimer_device_id) {
+    throw new ApiError(403, 'device_mismatch', 'Request device does not match claiming device.');
+  }
+  if (!initSlot.revealA) {
+    throw new ApiError(409, 'pairing_not_ready', 'Waiting for initiator reveal before claimer reveal.');
+  }
+  if (claimSlot.revealB) {
+    throw new ApiError(409, 'reveal_already_submitted', 'Claimer reveal was already submitted.');
+  }
+
+  const ePubB = await validatePublicP256Jwk(body.ePubB, 'ecdh', 'ePubB');
+  const idEcdhPubB = await validatePublicP256Jwk(body.idEcdhPubB, 'ecdh', 'idEcdhPubB');
+  if (timingSafeEqualStrings(canonicalizeJwk(idEcdhPubB), canonicalizeJwk(ePubB))) {
+    throw new ApiError(
+      400,
+      'invalid_jwk',
+      'idEcdhPubB must be distinct from the ephemeral pairing key ePubB.'
+    );
+  }
+  const nonceB = assertPairingNonce(body.nonceB, 'nonceB');
+  const computedCommitB = await sha256Hex(
+    canonicalizePairingCommitB({
+      claimerDeviceId: row.claimer_device_id,
+      pubSignB,
+      idEcdhPubB,
+      ePubB,
+      nonceB,
+    })
+  );
+  if (!timingSafeEqualStrings(computedCommitB, claimSlot.commitB)) {
+    throw new ApiError(400, 'commitment_mismatch', 'Claimer reveal does not match commitB.');
+  }
+
+  const transcriptMsg = canonicalizePairingTranscript({
+    pairingId: row.pairing_id,
+    groupId: row.group_id,
+    initiatorDeviceId: row.initiator_device_id,
+    claimerDeviceId: row.claimer_device_id,
+    pubSignA,
+    pubSignB,
+    idEcdhPubA: initSlot.revealA.idEcdhPubA,
+    idEcdhPubB,
+    commitA: initSlot.commitA,
+    commitB: claimSlot.commitB,
+    ePubA: initSlot.revealA.ePubA,
+    ePubB,
+    nonceA: initSlot.revealA.nonceA,
+    nonceB,
+  });
+  const sigOk = await verifyCanonicalSignature({
+    publicJwk: pubSignB,
+    signatureBase64: body.sigB,
+    message: transcriptMsg,
+  });
+  if (!sigOk) {
+    throw new ApiError(401, 'invalid_signature', 'Claimer reveal signature verification failed.');
+  }
+
+  const nextClaimJson = JSON.stringify({
+    v: PAIRING_PROTOCOL_VERSION,
+    commitB: claimSlot.commitB,
+    revealB: {
+      v: PAIRING_PROTOCOL_VERSION,
+      ePubB,
+      idEcdhPubB,
+      nonceB,
+      sigB: String(body.sigB),
+    },
+  } satisfies StoredClaimerSlotV2);
+
+  const updated = await env.DB.prepare(
+    `UPDATE pairings
+     SET claimer_e_pub_jwk = ?
+     WHERE pairing_id = ?
+       AND status = 'claimed'
+       AND expires_at > ?
+       AND claimer_e_pub_jwk = ?`
+  )
+    .bind(nextClaimJson, pairingId, nowMs, row.claimer_e_pub_jwk)
+    .run();
+
+  if (updated.meta.changes !== 1) {
+    throw new ApiError(409, 'reveal_conflict', 'Claimer reveal conflicted with another request.');
+  }
+
+  return jsonResponse(
+    { v: PAIRING_PROTOCOL_VERSION, pairingId, role: 'claimer', accepted: true },
     200,
     corsOrigin,
     isHttps
@@ -457,13 +875,13 @@ export async function handlePairApprove(
   });
   const body = parseJsonObject(rawBody);
 
+  assertPairingVersionV2(body.v);
   const claimerDeviceId = assertSafeId(body.claimerDeviceId, 'claimerDeviceId');
   const claimerPubSignJwk = await validatePublicP256Jwk(
     body.claimerPubSignJwk,
     'sign',
     'claimerPubSignJwk'
   );
-  const wrappedBundleJson = validateWrappedBundleJson(body.wrappedBundle);
   const rosterSig = validateRosterSig(body.rosterSig);
 
   const row = await env.DB.prepare('SELECT * FROM pairings WHERE pairing_id = ?')
@@ -477,8 +895,23 @@ export async function handlePairApprove(
     await env.DB.prepare('DELETE FROM pairings WHERE pairing_id = ?').bind(pairingId).run();
     throw new ApiError(410, 'pairing_expired', 'Pairing session has expired.');
   }
-  if (row.status !== 'claimed' || !row.claimer_device_id || !row.claimer_pub_sign_jwk) {
+  if (
+    row.status !== 'claimed' ||
+    !row.claimer_device_id ||
+    !row.claimer_pub_sign_jwk ||
+    !row.claimer_e_pub_jwk
+  ) {
     throw new ApiError(409, 'pairing_not_ready', 'Pairing session is not in a claimable state.');
+  }
+
+  const initSlot = parseInitiatorSlotV2(row.initiator_e_pub_jwk);
+  const claimSlot = parseClaimerSlotV2(row.claimer_e_pub_jwk);
+  if (!initSlot.revealA || !claimSlot.revealB) {
+    throw new ApiError(
+      409,
+      'pairing_not_ready',
+      'Both commitment reveals must complete before approval.'
+    );
   }
 
   const storedClaimerJwk = await validatePublicP256Jwk(
@@ -501,7 +934,70 @@ export async function handlePairApprove(
     );
   }
 
+  const pubSignA = await validatePublicP256Jwk(
+    JSON.parse(row.initiator_pub_sign_jwk) as unknown,
+    'sign',
+    'stored pubSignA'
+  );
+  const transcriptHash = await sha256Hex(
+    canonicalizePairingTranscript({
+      pairingId: row.pairing_id,
+      groupId: row.group_id,
+      initiatorDeviceId: row.initiator_device_id,
+      claimerDeviceId: row.claimer_device_id,
+      pubSignA,
+      pubSignB: storedClaimerJwk,
+      idEcdhPubA: initSlot.revealA.idEcdhPubA,
+      idEcdhPubB: claimSlot.revealB.idEcdhPubB,
+      commitA: initSlot.commitA,
+      commitB: claimSlot.commitB,
+      ePubA: initSlot.revealA.ePubA,
+      ePubB: claimSlot.revealB.ePubB,
+      nonceA: initSlot.revealA.nonceA,
+      nonceB: claimSlot.revealB.nonceB,
+    })
+  );
+
+  const wrappedBundleJson = validateWrappedBundleJson(body.wrappedBundle, {
+    pairingId: row.pairing_id,
+    contextId: row.pairing_id,
+    fromDeviceId: authDevice.deviceId,
+    toDeviceId: claimerDeviceId,
+    keyEpoch: authDevice.currentKeyEpoch,
+    transcriptHash,
+  });
+
+  // Atomic device-cap enforcement inside one transaction:
+  // Statement 0 inserts the claimer ONLY if the pairing is still claimed/unexpired AND
+  // active group devices < MAX_DEVICES_PER_GROUP. Statement 1 marks approved ONLY if
+  // that active device row exists in this group, preventing concurrent approvals from
+  // bypassing MAX_DEVICES_PER_GROUP or hitting duplicate UNIQUE errors.
   const batchRes = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO devices (
+        device_id, group_id, pub_sign_jwk, key_epoch_hint, created_at, last_seen_at
+      )
+      SELECT ?, ?, ?, ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM pairings
+        WHERE pairing_id = ? AND status = 'claimed' AND expires_at > ?
+      )
+      AND (
+        SELECT COUNT(*) FROM devices
+        WHERE group_id = ? AND revoked_at IS NULL
+      ) < ?`
+    ).bind(
+      claimerDeviceId,
+      authDevice.groupId,
+      JSON.stringify(storedClaimerJwk),
+      authDevice.currentKeyEpoch,
+      nowMs,
+      nowMs,
+      pairingId,
+      nowMs,
+      authDevice.groupId,
+      MAX_DEVICES_PER_GROUP
+    ),
     env.DB.prepare(
       `UPDATE pairings
        SET status = 'approved',
@@ -509,28 +1005,40 @@ export async function handlePairApprove(
            roster_sig = ?
        WHERE pairing_id = ?
          AND status = 'claimed'
-         AND expires_at > ?`
-    ).bind(wrappedBundleJson, rosterSig, pairingId, nowMs),
-    env.DB.prepare(
-      `INSERT INTO devices (
-        device_id, group_id, pub_sign_jwk, key_epoch_hint, created_at, last_seen_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`
+         AND expires_at > ?
+         AND EXISTS (
+           SELECT 1 FROM devices
+           WHERE device_id = ? AND group_id = ? AND revoked_at IS NULL
+         )`
     ).bind(
-      claimerDeviceId,
-      authDevice.groupId,
-      JSON.stringify(storedClaimerJwk),
-      authDevice.currentKeyEpoch,
+      wrappedBundleJson,
+      rosterSig,
+      pairingId,
       nowMs,
-      nowMs
+      claimerDeviceId,
+      authDevice.groupId
     ),
   ]);
 
-  if ((batchRes[0]?.meta.changes ?? 0) !== 1) {
+  if ((batchRes[0]?.meta.changes ?? 0) !== 1 || (batchRes[1]?.meta.changes ?? 0) !== 1) {
+    const activeAfter = await env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM devices WHERE group_id = ? AND revoked_at IS NULL'
+    )
+      .bind(authDevice.groupId)
+      .first<{ cnt: number }>();
+    if ((activeAfter?.cnt ?? 0) >= MAX_DEVICES_PER_GROUP) {
+      throw new ApiError(
+        409,
+        'max_devices_reached',
+        `This sync group has reached the maximum of ${MAX_DEVICES_PER_GROUP} active devices.`
+      );
+    }
     throw new ApiError(409, 'pairing_not_ready', 'Pairing approval conflicted with another request.');
   }
 
   return jsonResponse(
     {
+      v: PAIRING_PROTOCOL_VERSION,
       pairingId,
       status: 'approved',
       registeredDeviceId: claimerDeviceId,
@@ -596,7 +1104,7 @@ export async function handlePairResult(
     await env.DB.prepare('DELETE FROM pairings WHERE pairing_id = ?').bind(pairingId).run();
     throw new ApiError(410, 'pairing_expired', 'Pairing session has expired.');
   }
-  if (!row.claimer_device_id || !row.claimer_pub_sign_jwk) {
+  if (!row.claimer_device_id || !row.claimer_pub_sign_jwk || !row.claimer_e_pub_jwk) {
     throw new ApiError(401, 'unauthorized', 'Pairing session has not been claimed.');
   }
 
@@ -620,16 +1128,35 @@ export async function handlePairResult(
     throw new ApiError(403, 'device_mismatch', 'Request device does not match claiming device.');
   }
 
+  const initSlot = parseInitiatorSlotV2(row.initiator_e_pub_jwk);
+  const claimSlot = parseClaimerSlotV2(row.claimer_e_pub_jwk);
+
   if (row.status === 'claimed') {
     return jsonResponse(
-      { status: 'pending', expiresAt: row.expires_at },
+      {
+        v: PAIRING_PROTOCOL_VERSION,
+        status: 'pending',
+        stage: !initSlot.revealA
+          ? 'awaiting_initiator_reveal'
+          : !claimSlot.revealB
+            ? 'awaiting_claimer_reveal'
+            : 'awaiting_approval',
+        expiresAt: row.expires_at,
+        revealA: initSlot.revealA ?? null,
+      },
       200,
       corsOrigin,
       isHttps
     );
   }
 
-  if (row.status !== 'approved' || !row.wrapped_bundle_json || !row.roster_sig) {
+  if (
+    row.status !== 'approved' ||
+    !row.wrapped_bundle_json ||
+    !row.roster_sig ||
+    !initSlot.revealA ||
+    !claimSlot.revealB
+  ) {
     throw new ApiError(409, 'pairing_not_ready', 'Pairing session is not approved.');
   }
 
@@ -673,10 +1200,12 @@ export async function handlePairResult(
 
   return jsonResponse(
     {
+      v: PAIRING_PROTOCOL_VERSION,
       status: 'approved',
       groupId: consumed.group_id,
       initiatorDeviceId: consumed.initiator_device_id,
       initiatorPubSignJwk: JSON.parse(consumed.initiator_pub_sign_jwk) as PublicP256Jwk,
+      revealA: initSlot.revealA,
       wrappedBundle: JSON.parse(consumed.wrapped_bundle_json) as Record<string, unknown>,
       rosterSig: consumed.roster_sig,
       keyEpoch: deviceRow.current_key_epoch,

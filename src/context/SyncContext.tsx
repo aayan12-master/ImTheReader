@@ -61,7 +61,10 @@ interface SyncContextValue {
     code: string;
     deviceName?: string;
   }) => Promise<PendingJoinerPairing>;
-  pollJoinerPairingResult: () => Promise<'pending' | 'approved'>;
+  pollJoinerPairingResult: (params?: {
+    sasConfirmed?: boolean;
+  }) => Promise<'pending' | 'sas_ready' | 'approved'>;
+  getPendingJoinerPairing: () => PendingJoinerPairing | null;
   revokeDevice: (targetDeviceId: string) => Promise<{ newKeyEpoch: number }>;
   unlinkLocalDevice: () => Promise<void>;
   setSyncEnabled: (enabled: boolean) => Promise<void>;
@@ -195,7 +198,12 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
   const pollJoinerPairingResult = useCallback(
-    () => engineRef.current!.pollJoinerPairingResult(),
+    (params?: { sasConfirmed?: boolean }) =>
+      engineRef.current!.pollJoinerPairingResult(params),
+    []
+  );
+  const getPendingJoinerPairing = useCallback(
+    () => engineRef.current!.getPendingJoinerPairing(),
     []
   );
   const revokeDevice = useCallback(
@@ -237,6 +245,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({
       cancelPairing,
       claimPairingAsJoiner,
       pollJoinerPairingResult,
+      getPendingJoinerPairing,
       revokeDevice,
       unlinkLocalDevice,
       setSyncEnabled,
@@ -256,6 +265,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({
       cancelPairing,
       claimPairingAsJoiner,
       pollJoinerPairingResult,
+      getPendingJoinerPairing,
       revokeDevice,
       unlinkLocalDevice,
       setSyncEnabled,

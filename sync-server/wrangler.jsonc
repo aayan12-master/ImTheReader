@@ -15,13 +15,13 @@
     "ENVIRONMENT": "production",
     // Comma-separated exact HTTPS origins allowed to call this relay.
     // Never use "*" in production. Override via Wrangler dashboard or vars.
-    "ALLOWED_ORIGINS": "https://imthereader.example.com"
+    "ALLOWED_ORIGINS": "https://imthereader.pages.dev,https://imthereader.vercel.app"
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "imthereader-sync-relay",
-      "database_id": "<REPLACE_WITH_D1_DATABASE_ID>",
+      "database_id": "987dfedf-70b3-44f5-a69a-44bfbc7ab76b",
       "migrations_dir": "migrations"
     }
   ],

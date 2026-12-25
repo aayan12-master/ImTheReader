@@ -1,7 +1,11 @@
 import {
+  PAIRING_CODE_LENGTH,
+  PAIRING_PROTOCOL_VERSION,
   SYNC_MAX_PACKET_BYTES,
   SYNC_PROTOCOL_VERSION,
+  type DeviceRosterEntry,
   type EncryptedSyncPacket,
+  type PairingTranscriptFields,
   type SyncOperationPayload,
   type SyncPacketAad,
   type WrappedKeyBundle,
@@ -66,12 +70,13 @@ export function canonicalizeAad(aad: SyncPacketAad): string {
 }
 
 function canonicalizeWrapAad(meta: {
-  v: 1;
+  v: typeof SYNC_PROTOCOL_VERSION | typeof PAIRING_PROTOCOL_VERSION;
   purpose: 'pair_wrap' | 'key_rotation';
   contextId: string;
   fromDeviceId: string;
   toDeviceId: string;
   keyEpoch: number;
+  transcriptHash?: string;
 }): string {
   return JSON.stringify({
     contextId: meta.contextId,
@@ -79,8 +84,185 @@ function canonicalizeWrapAad(meta: {
     keyEpoch: meta.keyEpoch,
     purpose: meta.purpose,
     toDeviceId: meta.toDeviceId,
+    ...(meta.transcriptHash !== undefined ? { transcriptHash: meta.transcriptHash } : {}),
     v: meta.v,
   });
+}
+
+export interface KeyRotationSignatureFields {
+  groupId: string;
+  senderDeviceId: string;
+  opId: string;
+  deviceSeq: number;
+  hlc: string;
+  oldKeyEpoch: number;
+  newKeyEpoch: number;
+  bundles: Record<string, WrappedKeyBundle>;
+}
+
+function canonicalizePublicJwkForSig(jwk: JsonWebKey | undefined): {
+  crv?: string;
+  kty?: string;
+  x?: string;
+  y?: string;
+} | null {
+  if (!jwk || typeof jwk !== 'object') return null;
+  return {
+    crv: jwk.crv,
+    kty: jwk.kty,
+    x: jwk.x,
+    y: jwk.y,
+  };
+}
+
+function canonicalizeWrappedBundleForSig(bundle: WrappedKeyBundle): Record<string, unknown> {
+  return {
+    aad: bundle.aad,
+    ciphertext: bundle.ciphertext,
+    contextId: bundle.contextId,
+    ephemeralPubJwk: canonicalizePublicJwkForSig(bundle.ephemeralPubJwk),
+    fromDeviceId: bundle.fromDeviceId,
+    iv: bundle.iv,
+    keyEpoch: bundle.keyEpoch,
+    purpose: bundle.purpose,
+    toDeviceId: bundle.toDeviceId,
+    v: bundle.v,
+  };
+}
+
+/**
+ * Deterministic canonical JSON representation signed by the rotating sender's
+ * long-term ECDSA P-256 identity key. Binds group, sender, op metadata,
+ * old/new key epochs, protocol version, and every sorted recipient key bundle.
+ */
+export function canonicalizeKeyRotationMessage(fields: KeyRotationSignatureFields): string {
+  const sortedBundles: Record<string, Record<string, unknown>> = {};
+  for (const recipientId of Object.keys(fields.bundles).sort()) {
+    sortedBundles[recipientId] = canonicalizeWrappedBundleForSig(fields.bundles[recipientId]);
+  }
+  return JSON.stringify({
+    bundles: sortedBundles,
+    deviceSeq: fields.deviceSeq,
+    groupId: fields.groupId,
+    hlc: fields.hlc,
+    newKeyEpoch: fields.newKeyEpoch,
+    oldKeyEpoch: fields.oldKeyEpoch,
+    opId: fields.opId,
+    purpose: 'key_rotation_envelope',
+    senderDeviceId: fields.senderDeviceId,
+    v: SYNC_PROTOCOL_VERSION,
+  });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidWrappedBundleShape(value: unknown): value is WrappedKeyBundle {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.v === SYNC_PROTOCOL_VERSION &&
+    value.purpose === 'key_rotation' &&
+    typeof value.contextId === 'string' &&
+    typeof value.fromDeviceId === 'string' &&
+    typeof value.toDeviceId === 'string' &&
+    typeof value.keyEpoch === 'number' &&
+    Number.isSafeInteger(value.keyEpoch) &&
+    typeof value.iv === 'string' &&
+    typeof value.ciphertext === 'string' &&
+    typeof value.aad === 'string' &&
+    sanitizePublicP256Jwk(value.ephemeralPubJwk) !== null
+  );
+}
+
+export function normalizeKeyRotationBundles(
+  raw: unknown
+): Record<string, WrappedKeyBundle> | null {
+  if (!isPlainObject(raw)) return null;
+  const entries = Object.entries(raw);
+  if (entries.length === 0) return null;
+  const out: Record<string, WrappedKeyBundle> = {};
+  for (const [recipientId, bundle] of entries) {
+    if (!recipientId || !isValidWrappedBundleShape(bundle)) {
+      return null;
+    }
+    if (bundle.toDeviceId !== recipientId) {
+      return null;
+    }
+    out[recipientId] = bundle;
+  }
+  return out;
+}
+
+export async function signKeyRotationPayload(params: {
+  privateKey: CryptoKey;
+  fields: KeyRotationSignatureFields;
+}): Promise<string> {
+  const canonical = canonicalizeKeyRotationMessage(params.fields);
+  const sigBuf = await getSubtle().sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    params.privateKey,
+    toArrayBuffer(textEncoder.encode(canonical))
+  );
+  return bytesToBase64(new Uint8Array(sigBuf));
+}
+
+export async function verifyKeyRotationSignature(params: {
+  publicJwk: JsonWebKey;
+  signatureBase64: unknown;
+  fields: KeyRotationSignatureFields;
+}): Promise<boolean> {
+  if (typeof params.signatureBase64 !== 'string' || params.signatureBase64.length === 0) {
+    return false;
+  }
+  if (
+    params.signatureBase64.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(params.signatureBase64)
+  ) {
+    return false;
+  }
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = base64ToBytes(params.signatureBase64);
+  } catch {
+    return false;
+  }
+  if (sigBytes.byteLength !== 64) {
+    return false;
+  }
+  if (
+    !isPlainObject(params.publicJwk) ||
+    'd' in params.publicJwk ||
+    params.publicJwk.kty !== 'EC' ||
+    params.publicJwk.crv !== 'P-256' ||
+    typeof params.publicJwk.x !== 'string' ||
+    typeof params.publicJwk.y !== 'string'
+  ) {
+    return false;
+  }
+  if (Array.isArray(params.publicJwk.key_ops)) {
+    const ops = params.publicJwk.key_ops.map(String);
+    if (ops.includes('sign') || ops.includes('deriveBits') || ops.includes('deriveKey')) {
+      return false;
+    }
+  }
+  try {
+    const pubKey = await importEcdsaPublicJwk({
+      kty: 'EC',
+      crv: 'P-256',
+      x: params.publicJwk.x,
+      y: params.publicJwk.y,
+    });
+    const canonical = canonicalizeKeyRotationMessage(params.fields);
+    return await getSubtle().verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      pubKey,
+      toArrayBuffer(sigBytes),
+      toArrayBuffer(textEncoder.encode(canonical))
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function sha256Hex(input: string | Uint8Array): Promise<string> {
@@ -90,17 +272,17 @@ export async function sha256Hex(input: string | Uint8Array): Promise<string> {
 }
 
 /**
- * Generates an 8-character Crockford Base32 one-time pairing code (`XXXX-XXXX`, 40 bits entropy).
- * Never used directly as a permanent encryption key.
+ * Generates a 12-character Crockford Base32 one-time pairing code (`XXXX-XXXX-XXXX`, 60 bits entropy).
+ * Never used directly as a permanent encryption key. `rand[i] & 31` is unbiased since 256 % 32 === 0.
  */
 export function generatePairingCode(): string {
-  const rand = new Uint8Array(8);
+  const rand = new Uint8Array(PAIRING_CODE_LENGTH);
   globalThis.crypto.getRandomValues(rand);
   let chars = '';
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < PAIRING_CODE_LENGTH; i++) {
     chars += CROCKFORD_ALPHABET[rand[i] & 31];
   }
-  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
 }
 
 export function normalizePairingCode(raw: string): string {
@@ -109,15 +291,372 @@ export function normalizePairingCode(raw: string): string {
     .replace(/[\s-]+/g, '')
     .replace(/O/g, '0')
     .replace(/[IL]/g, '1');
-  if (!/^[0-9A-HJKMNP-TV-Z]{8}$/.test(cleaned)) {
-    throw new Error('Pairing code must be 8 valid characters (e.g., K7M2-9P4R).');
+  if (!/^[0-9A-HJKMNP-TV-Z]{12}$/.test(cleaned)) {
+    throw new Error(
+      'Pairing code must be 12 valid characters (e.g., K7M2-9P4R-3X8W).'
+    );
   }
   return cleaned;
 }
 
 export async function computePairingLookupId(rawCode: string): Promise<string> {
   const normalized = normalizePairingCode(rawCode);
-  return sha256Hex(`imthereader-pair-lookup-v1:${normalized}`);
+  return sha256Hex(`imthereader-pair-lookup-v2:${normalized}`);
+}
+
+export function generatePairingNonce(): string {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytesToBase64(bytes);
+}
+
+function canonicalizeJwkCoords(jwk: JsonWebKey): { crv: 'P-256'; kty: 'EC'; x: string; y: string } {
+  if (
+    !isPlainObject(jwk) ||
+    'd' in jwk ||
+    jwk.kty !== 'EC' ||
+    jwk.crv !== 'P-256' ||
+    typeof jwk.x !== 'string' ||
+    typeof jwk.y !== 'string'
+  ) {
+    throw new Error('Expected a public EC P-256 JWK.');
+  }
+  if (Array.isArray(jwk.key_ops)) {
+    const ops = jwk.key_ops.map(String);
+    if (ops.includes('sign') || ops.includes('deriveBits') || ops.includes('deriveKey')) {
+      throw new Error('Public EC P-256 JWK must not declare private key_ops.');
+    }
+  }
+  return {
+    crv: 'P-256',
+    kty: 'EC',
+    x: jwk.x,
+    y: jwk.y,
+  };
+}
+
+export function sanitizePublicP256Jwk(raw: unknown): JsonWebKey | null {
+  if (!isPlainObject(raw)) return null;
+  try {
+    return canonicalizeJwkCoords(raw as JsonWebKey);
+  } catch {
+    return null;
+  }
+}
+
+export function areSameCanonicalPublicP256Jwks(a: unknown, b: unknown): boolean {
+  const cleanA = sanitizePublicP256Jwk(a);
+  const cleanB = sanitizePublicP256Jwk(b);
+  if (!cleanA || !cleanB) return false;
+  return cleanA.x === cleanB.x && cleanA.y === cleanB.y;
+}
+
+export function canonicalizePairingCommitA(params: {
+  groupId: string;
+  initiatorDeviceId: string;
+  pubSignA: JsonWebKey;
+  idEcdhPubA: JsonWebKey;
+  ePubA: JsonWebKey;
+  nonceA: string;
+}): string {
+  return JSON.stringify({
+    ePubA: canonicalizeJwkCoords(params.ePubA),
+    groupId: params.groupId,
+    idEcdhPubA: canonicalizeJwkCoords(params.idEcdhPubA),
+    initiatorDeviceId: params.initiatorDeviceId,
+    nonceA: params.nonceA,
+    pubSignA: canonicalizeJwkCoords(params.pubSignA),
+    purpose: 'pair_commit_a',
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+}
+
+export function canonicalizePairingCommitB(params: {
+  claimerDeviceId: string;
+  pubSignB: JsonWebKey;
+  idEcdhPubB: JsonWebKey;
+  ePubB: JsonWebKey;
+  nonceB: string;
+}): string {
+  return JSON.stringify({
+    claimerDeviceId: params.claimerDeviceId,
+    ePubB: canonicalizeJwkCoords(params.ePubB),
+    idEcdhPubB: canonicalizeJwkCoords(params.idEcdhPubB),
+    nonceB: params.nonceB,
+    pubSignB: canonicalizeJwkCoords(params.pubSignB),
+    purpose: 'pair_commit_b',
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+}
+
+export async function computePairingCommitA(params: {
+  groupId: string;
+  initiatorDeviceId: string;
+  pubSignA: JsonWebKey;
+  idEcdhPubA: JsonWebKey;
+  ePubA: JsonWebKey;
+  nonceA: string;
+}): Promise<string> {
+  return sha256Hex(canonicalizePairingCommitA(params));
+}
+
+export async function computePairingCommitB(params: {
+  claimerDeviceId: string;
+  pubSignB: JsonWebKey;
+  idEcdhPubB: JsonWebKey;
+  ePubB: JsonWebKey;
+  nonceB: string;
+}): Promise<string> {
+  return sha256Hex(canonicalizePairingCommitB(params));
+}
+
+export function canonicalizePairingRevealAMessage(params: {
+  pairingId: string;
+  groupId: string;
+  initiatorDeviceId: string;
+  claimerDeviceId: string;
+  pubSignA: JsonWebKey;
+  pubSignB: JsonWebKey;
+  idEcdhPubA: JsonWebKey;
+  commitA: string;
+  commitB: string;
+  ePubA: JsonWebKey;
+  nonceA: string;
+}): string {
+  return JSON.stringify({
+    claimerDeviceId: params.claimerDeviceId,
+    commitA: params.commitA,
+    commitB: params.commitB,
+    ePubA: canonicalizeJwkCoords(params.ePubA),
+    groupId: params.groupId,
+    idEcdhPubA: canonicalizeJwkCoords(params.idEcdhPubA),
+    initiatorDeviceId: params.initiatorDeviceId,
+    nonceA: params.nonceA,
+    pairingId: params.pairingId,
+    pubSignA: canonicalizeJwkCoords(params.pubSignA),
+    pubSignB: canonicalizeJwkCoords(params.pubSignB),
+    purpose: 'pair_reveal_a',
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+}
+
+export function canonicalizePairingTranscript(fields: PairingTranscriptFields): string {
+  return JSON.stringify({
+    claimerDeviceId: fields.claimerDeviceId,
+    commitA: fields.commitA,
+    commitB: fields.commitB,
+    ePubA: canonicalizeJwkCoords(fields.ePubA),
+    ePubB: canonicalizeJwkCoords(fields.ePubB),
+    groupId: fields.groupId,
+    idEcdhPubA: canonicalizeJwkCoords(fields.idEcdhPubA),
+    idEcdhPubB: canonicalizeJwkCoords(fields.idEcdhPubB),
+    initiatorDeviceId: fields.initiatorDeviceId,
+    nonceA: fields.nonceA,
+    nonceB: fields.nonceB,
+    pairingId: fields.pairingId,
+    pubSignA: canonicalizeJwkCoords(fields.pubSignA),
+    pubSignB: canonicalizeJwkCoords(fields.pubSignB),
+    purpose: 'pair_transcript',
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+}
+
+export interface DeviceRosterSignatureFields {
+  groupId: string;
+  issuerDeviceId: string;
+  roster: DeviceRosterEntry[];
+  rosterTimestampMs: number;
+  rosterNonce: string;
+}
+
+export interface DeviceMetaSignatureFields {
+  groupId: string;
+  senderDeviceId: string;
+  opId: string;
+  deviceSeq: number;
+  hlc: string;
+  name: string;
+  identitySignPubJwk: JsonWebKey;
+  identityEcdhPubJwk: JsonWebKey;
+  rosterDigest?: string;
+}
+
+export function canonicalizeDeviceRosterMessage(fields: DeviceRosterSignatureFields): string {
+  const sorted = [...fields.roster].sort((a, b) => a.deviceId.localeCompare(b.deviceId));
+  return JSON.stringify({
+    groupId: fields.groupId,
+    issuerDeviceId: fields.issuerDeviceId,
+    purpose: 'device_roster',
+    roster: sorted.map((entry) => ({
+      deviceId: entry.deviceId,
+      identityEcdhPubJwk: canonicalizeJwkCoords(entry.identityEcdhPubJwk),
+      identitySignPubJwk: canonicalizeJwkCoords(entry.identitySignPubJwk),
+      name: entry.name,
+    })),
+    rosterNonce: fields.rosterNonce,
+    rosterTimestampMs: fields.rosterTimestampMs,
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+}
+
+export async function computeDeviceRosterDigest(params: {
+  groupId: string;
+  issuerDeviceId: string;
+  roster: DeviceRosterEntry[];
+  rosterTimestampMs: number;
+  rosterNonce: string;
+  rosterSig: string;
+}): Promise<string> {
+  return sha256Hex(
+    JSON.stringify({
+      message: canonicalizeDeviceRosterMessage(params),
+      rosterSig: params.rosterSig,
+    })
+  );
+}
+
+export async function signDeviceRosterPayload(params: {
+  privateKey: CryptoKey;
+  fields: DeviceRosterSignatureFields;
+}): Promise<string> {
+  return signCanonicalMessage({
+    privateKey: params.privateKey,
+    message: canonicalizeDeviceRosterMessage(params.fields),
+  });
+}
+
+export async function verifyDeviceRosterSignature(params: {
+  publicJwk: JsonWebKey;
+  signatureBase64: unknown;
+  fields: DeviceRosterSignatureFields;
+}): Promise<boolean> {
+  try {
+    return await verifyCanonicalSignature({
+      publicJwk: params.publicJwk,
+      signatureBase64: params.signatureBase64,
+      message: canonicalizeDeviceRosterMessage(params.fields),
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function canonicalizeDeviceMetaMessage(fields: DeviceMetaSignatureFields): string {
+  return JSON.stringify({
+    deviceId: fields.senderDeviceId,
+    deviceSeq: fields.deviceSeq,
+    groupId: fields.groupId,
+    hlc: fields.hlc,
+    identityEcdhPubJwk: canonicalizeJwkCoords(fields.identityEcdhPubJwk),
+    identitySignPubJwk: canonicalizeJwkCoords(fields.identitySignPubJwk),
+    name: fields.name,
+    opId: fields.opId,
+    purpose: 'device_meta_auth',
+    ...(fields.rosterDigest !== undefined ? { rosterDigest: fields.rosterDigest } : {}),
+    senderDeviceId: fields.senderDeviceId,
+    v: PAIRING_PROTOCOL_VERSION,
+  });
+}
+
+export async function signDeviceMetaPayload(params: {
+  privateKey: CryptoKey;
+  fields: DeviceMetaSignatureFields;
+}): Promise<string> {
+  return signCanonicalMessage({
+    privateKey: params.privateKey,
+    message: canonicalizeDeviceMetaMessage(params.fields),
+  });
+}
+
+export async function verifyDeviceMetaSignature(params: {
+  publicJwk: JsonWebKey;
+  signatureBase64: unknown;
+  fields: DeviceMetaSignatureFields;
+}): Promise<boolean> {
+  try {
+    return await verifyCanonicalSignature({
+      publicJwk: params.publicJwk,
+      signatureBase64: params.signatureBase64,
+      message: canonicalizeDeviceMetaMessage(params.fields),
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function computePairingTranscriptHash(
+  fields: PairingTranscriptFields
+): Promise<string> {
+  return sha256Hex(canonicalizePairingTranscript(fields));
+}
+
+export async function signCanonicalMessage(params: {
+  privateKey: CryptoKey;
+  message: string;
+}): Promise<string> {
+  const sigBuf = await getSubtle().sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    params.privateKey,
+    toArrayBuffer(textEncoder.encode(params.message))
+  );
+  return bytesToBase64(new Uint8Array(sigBuf));
+}
+
+export async function verifyCanonicalSignature(params: {
+  publicJwk: JsonWebKey;
+  signatureBase64: unknown;
+  message: string;
+}): Promise<boolean> {
+  if (typeof params.signatureBase64 !== 'string' || params.signatureBase64.length === 0) {
+    return false;
+  }
+  if (
+    params.signatureBase64.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(params.signatureBase64)
+  ) {
+    return false;
+  }
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = base64ToBytes(params.signatureBase64);
+  } catch {
+    return false;
+  }
+  if (sigBytes.byteLength !== 64) {
+    return false;
+  }
+  if (
+    !isPlainObject(params.publicJwk) ||
+    'd' in params.publicJwk ||
+    params.publicJwk.kty !== 'EC' ||
+    params.publicJwk.crv !== 'P-256' ||
+    typeof params.publicJwk.x !== 'string' ||
+    typeof params.publicJwk.y !== 'string'
+  ) {
+    return false;
+  }
+  if (Array.isArray(params.publicJwk.key_ops)) {
+    const ops = params.publicJwk.key_ops.map(String);
+    if (ops.includes('sign') || ops.includes('deriveBits') || ops.includes('deriveKey')) {
+      return false;
+    }
+  }
+  try {
+    const pubKey = await importEcdsaPublicJwk({
+      kty: 'EC',
+      crv: 'P-256',
+      x: params.publicJwk.x,
+      y: params.publicJwk.y,
+    });
+    return await getSubtle().verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      pubKey,
+      toArrayBuffer(sigBytes),
+      toArrayBuffer(textEncoder.encode(params.message))
+    );
+  } catch {
+    return false;
+  }
 }
 
 export interface DeviceIdentityKeys {
@@ -238,25 +777,30 @@ export async function derivePairingWrapKey(params: {
   peerEphemeralPubJwk: JsonWebKey;
   rawCode: string;
   lookupId: string;
+  transcriptHash: string;
 }): Promise<CryptoKey> {
   const normalized = normalizePairingCode(params.rawCode);
   return deriveEcdhAesKey({
     privateKey: params.ephemeralPrivateKey,
     peerPublicJwk: params.peerEphemeralPubJwk,
-    salt: textEncoder.encode(`${params.lookupId}:${normalized}`),
-    info: 'imthereader-pair-wrap-v1',
+    salt: textEncoder.encode(
+      `${params.transcriptHash}:${params.lookupId}:${normalized}`
+    ),
+    info: 'imthereader-pair-wrap-v2',
   });
 }
 
 /**
- * Derives a deterministic 6-digit Short Authentication String (SAS) shown on both
- * devices during pairing so the user can confirm no active MITM replaced public keys.
+ * Derives a deterministic 6-digit Short Authentication String (SAS) bound to:
+ * - ECDH shared secret of both ephemeral keys
+ * - Full canonical PairingTranscriptFields hash (protocol version, pairingId, groupId,
+ *   initiator/claimer device IDs, both long-term signing keys, both commitments, both
+ *   ephemeral ECDH keys, and both reveal nonces).
  */
 export async function derivePairingSasCode(params: {
   ephemeralPrivateKey: CryptoKey;
   peerEphemeralPubJwk: JsonWebKey;
-  initiatorPubJwk: JsonWebKey;
-  claimerPubJwk: JsonWebKey;
+  transcript: PairingTranscriptFields;
 }): Promise<string> {
   const subtle = getSubtle();
   const peerKey = await importEcdhPublicJwk(params.peerEphemeralPubJwk);
@@ -265,19 +809,16 @@ export async function derivePairingSasCode(params: {
     params.ephemeralPrivateKey,
     256
   );
+  const transcriptHash = await computePairingTranscriptHash(params.transcript);
   const hkdfBase = await subtle.importKey('raw', sharedBits, 'HKDF', false, [
     'deriveBits',
   ]);
-  const saltInput = JSON.stringify({
-    c: { x: params.claimerPubJwk.x, y: params.claimerPubJwk.y },
-    i: { x: params.initiatorPubJwk.x, y: params.initiatorPubJwk.y },
-  });
   const derived = await subtle.deriveBits(
     {
       name: 'HKDF',
       hash: 'SHA-256',
-      salt: toArrayBuffer(textEncoder.encode(saltInput)),
-      info: toArrayBuffer(textEncoder.encode('imthereader-sas-v1')),
+      salt: toArrayBuffer(textEncoder.encode(transcriptHash)),
+      info: toArrayBuffer(textEncoder.encode('imthereader-sas-v2')),
     },
     hkdfBase,
     32
@@ -296,18 +837,22 @@ export async function wrapSyncKeyWithKey(params: {
   toDeviceId: string;
   keyEpoch: number;
   ephemeralPubJwk?: JsonWebKey;
+  version?: typeof SYNC_PROTOCOL_VERSION | typeof PAIRING_PROTOCOL_VERSION;
+  transcriptHash?: string;
 }): Promise<WrappedKeyBundle> {
   const subtle = getSubtle();
   const rawSyncKey = await subtle.exportKey('raw', params.syncKey);
   const iv = new Uint8Array(12);
   globalThis.crypto.getRandomValues(iv);
+  const bundleVersion = params.version ?? SYNC_PROTOCOL_VERSION;
   const aad = canonicalizeWrapAad({
-    v: SYNC_PROTOCOL_VERSION,
+    v: bundleVersion,
     purpose: params.purpose,
     contextId: params.contextId,
     fromDeviceId: params.fromDeviceId,
     toDeviceId: params.toDeviceId,
     keyEpoch: params.keyEpoch,
+    ...(params.transcriptHash !== undefined ? { transcriptHash: params.transcriptHash } : {}),
   });
   const ctBuf = await subtle.encrypt(
     {
@@ -319,7 +864,7 @@ export async function wrapSyncKeyWithKey(params: {
     rawSyncKey
   );
   return {
-    v: SYNC_PROTOCOL_VERSION,
+    v: bundleVersion,
     purpose: params.purpose,
     contextId: params.contextId,
     fromDeviceId: params.fromDeviceId,
@@ -340,15 +885,24 @@ export async function unwrapSyncKeyWithKey(params: {
   expectedFromDeviceId: string;
   expectedToDeviceId: string;
   expectedKeyEpoch: number;
+  expectedVersion?: typeof SYNC_PROTOCOL_VERSION | typeof PAIRING_PROTOCOL_VERSION;
+  expectedTranscriptHash?: string;
 }): Promise<CryptoKey> {
   const subtle = getSubtle();
+  const expectedVersion = params.expectedVersion ?? SYNC_PROTOCOL_VERSION;
+  if (params.bundle.v !== expectedVersion) {
+    throw new Error('Wrapped key protocol version mismatch — refusing to import key.');
+  }
   const expectedAad = canonicalizeWrapAad({
-    v: SYNC_PROTOCOL_VERSION,
+    v: expectedVersion,
     purpose: params.expectedPurpose,
     contextId: params.expectedContextId,
     fromDeviceId: params.expectedFromDeviceId,
     toDeviceId: params.expectedToDeviceId,
     keyEpoch: params.expectedKeyEpoch,
+    ...(params.expectedTranscriptHash !== undefined
+      ? { transcriptHash: params.expectedTranscriptHash }
+      : {}),
   });
   if (params.bundle.aad !== expectedAad) {
     throw new Error('Wrapped key AAD mismatch — refusing to import key.');

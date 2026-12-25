@@ -34,12 +34,25 @@ Verified against official Cloudflare documentation (`developers.cloudflare.com`)
 | `DB` | D1 binding | Yes | Bound in `wrangler.jsonc` (`imthereader-sync-relay`) |
 | `PAIR_RATE_LIMITER` | Rate Limit binding | Recommended | Fast edge shield (`10 req / 60 s`) on pairing endpoints |
 | `SYNC_RATE_LIMITER` | Rate Limit binding | Recommended | Fast edge shield (`120 req / 60 s`) on sync/device endpoints |
-| `ENVIRONMENT` | Plain var | Yes | `"production"` or `"development"` |
+| `ENVIRONMENT` | Plain var | Yes | Must be `"production"` in production. Only explicit `"development"` or `"test"` enables the local dev salt or `ALLOW_INSECURE_HTTP`. Missing or misspelled values fail closed (`500`). |
 | `ALLOWED_ORIGINS` | Plain var | Yes | Comma-separated **exact** HTTPS origins allowed by CORS (never `*` in production) |
-| `ALLOW_INSECURE_HTTP` | Plain var | Local only | Must be unset or `"false"` in production; `"true"` allows `http://127.0.0.1` in local dev/tests |
-| `RATE_LIMIT_SALT` | **Secret** | Yes (prod) | Random ≥ 16-char secret (64 hex recommended) used to HMAC-hash client IPs before storing rate-limit buckets. Production **fails closed (`500`)** if omitted. |
+| `ALLOW_INSECURE_HTTP` | Plain var | Local only | Must be unset or `"false"` in production; honored **only** when `ENVIRONMENT` is `"development"` or `"test"` |
+| `RATE_LIMIT_SALT` | **Secret** | Yes (prod) | Random ≥ 16-char secret (32 random bytes / 64 hex recommended) used to HMAC-hash client IPs before storing rate-limit buckets. Fails closed (`500`) if missing or `< 16` chars outside `"development"`/`"test"`. |
+| `PAIRING_LOOKUP_SECRET` | **Secret** | Recommended (prod) | Dedicated random ≥ 16-char secret (32 random bytes / 64 hex recommended) for server-side HMAC derivation of `pairings.lookup_id`. **If configured (non-empty) and `< 16` chars, the Worker fails closed (`500`) — never silently falls back to `RATE_LIMIT_SALT`.** When omitted/empty, falls back to the validated `RATE_LIMIT_SALT` with strict domain separation. |
 
 **Never commit secrets or `.dev.vars`.** Only `.dev.vars.example` belongs in Git.
+
+---
+
+## Pairing Protocol v2 & Coordinated Cutover
+
+This relay enforces **Pairing Protocol v2** (`pairingProtocolVersion: 2` in `GET /v1/health`):
+- 12-character Crockford Base32 pairing codes (60 bits CSPRNG entropy) with server-secret HMAC `lookup_id`.
+- Mandatory two-party **commit-before-reveal** via `POST /v1/pair/:pairingId/reveal` binding both devices' long-term ECDSA signing keys (`pubSignA`, `pubSignB`) and long-term ECDH identity keys (`idEcdhPubA`, `idEcdhPubB`), strictly rejecting reuse of ephemeral pairing keys as permanent identity keys.
+- Transcript-bound 6-digit SAS verification and confirmation required on **both** devices.
+- Strict v1 downgrade rejection (`400 unsupported_pairing_version`) across `/v1/pair/init`, `/v1/pair/claim`, `/v1/pair/:id/reveal`, and `/v1/pair/:id/approve`.
+
+**Coordinated client/server cutover:** Because v2 rejects v1 pairing clients, configure `PAIRING_LOOKUP_SECRET` first, then deploy the updated `sync-server` Worker and the updated frontend (`dist`) together. Existing paired devices continue syncing encrypted v1 packets across the cutover; only pairing requires v2 on both sides.
 
 ---
 
@@ -48,11 +61,20 @@ Verified against official Cloudflare documentation (`developers.cloudflare.com`)
 From `sync-server/`:
 
 ```powershell
-# TypeScript strict check (reuses repo TypeScript compiler)
+# TypeScript strict check for src/ (and test/ via tsconfig.test.json)
 npm run typecheck
 
-# Integration & security tests (real Node node:sqlite + real Web Crypto + Phase 2A client crypto)
+# Integration & security tests (real Node node:sqlite + real Web Crypto + client crypto)
 npm test
+```
+
+From the repository root:
+
+```powershell
+npx tsc -b --noEmit
+npm test
+npm run build
+npx playwright test --reporter=list
 ```
 
 ---
@@ -78,15 +100,16 @@ Requires Node.js and a Cloudflare account (Free tier works).
    "ALLOWED_ORIGINS": "https://your-imthereader-domain.example"
    ```
 
-4. **Apply the D1 schema migration:**
+4. **Apply D1 schema migrations** (`0001_init.sql` and `0002_epoch_idempotency.sql`):
    ```bash
    npx wrangler d1 migrations apply imthereader-sync-relay --remote
    ```
    *(For local `wrangler dev`, use `--local`.)*
 
-5. **Set the `RATE_LIMIT_SALT` secret** (generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`):
+5. **Set production secrets** (generate each separately with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`):
    ```bash
    npx wrangler secret put RATE_LIMIT_SALT
+   npx wrangler secret put PAIRING_LOOKUP_SECRET
    ```
 
 6. **Deploy the Worker:**
@@ -97,7 +120,7 @@ Requires Node.js and a Cloudflare account (Free tier works).
 7. **Verify deployment:**
    ```bash
    curl https://<your-worker-url>/v1/health
-   # Expected: {"ok":true,"apiVersion":1}
+   # Expected: {"ok":true,"apiVersion":1,"pairingProtocolVersion":2}
    ```
 
 8. **Local Wrangler dev testing:**

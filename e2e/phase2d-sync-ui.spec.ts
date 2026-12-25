@@ -242,28 +242,36 @@ test.describe('Phase 2D — Sync & Devices UI', () => {
       await pageA.getByTestId('pair-generate-btn').click();
       await expect(pageA.getByTestId('pair-generated-code')).toBeVisible();
       const pairCode = (await pageA.getByTestId('pair-generated-code').textContent())?.trim() ?? '';
-      expect(pairCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
+      expect(pairCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
 
-      // Claim pairing on Device B (mobile viewport)
+      // Claim pairing on Device B (mobile viewport) -> locks commitB
       await pageB.getByTestId('sync-relay-url-input').fill(relay.url);
       await pageB.getByTestId('sync-device-name-input').fill('Pocket Phone');
       await pageB.getByTestId('pair-join-code-input').fill(pairCode);
       await pageB.getByTestId('pair-claim-btn').click();
       await expect(pageB.getByTestId('pair-joiner-sas-panel')).toBeVisible();
+
+      // Initiator detects claim and reveals commitA opening; joiner reveals commitB opening & displays SAS
+      await pageA.getByTestId('pair-check-status-btn').click();
+      await expect(pageB.getByTestId('pair-sas-code-b')).toBeVisible({ timeout: 10_000 });
       const sasB = (await pageB.getByTestId('pair-sas-code-b').textContent())?.trim() ?? '';
       expect(sasB).toMatch(/^\d{6}$/);
+      // Device B's Confirm & Join button MUST stay disabled until SAS checkbox is confirmed
+      await expect(pageB.getByTestId('pair-join-check-btn')).toBeDisabled();
 
-      // Device A polls status and sees identical SAS code; approve disabled until confirmed
-      await pageA.getByTestId('pair-check-status-btn').click();
-      await expect(pageA.getByTestId('pair-sas-initiator')).toBeVisible();
+      // Initiator receives revealB and displays matching SAS; approve disabled until confirmed
+      await expect(pageA.getByTestId('pair-sas-initiator')).toBeVisible({ timeout: 10_000 });
       const sasA = (await pageA.getByTestId('pair-sas-code-a').textContent())?.trim() ?? '';
       expect(sasA).toBe(sasB);
       await expect(pageA.getByTestId('pair-approve-btn')).toBeDisabled();
 
-      // Confirm SAS checkbox and approve
+      // Confirm SAS checkbox on BOTH devices, approve on A, then complete join on B
       await pageA.getByTestId('pair-sas-confirm-checkbox').check();
       await expect(pageA.getByTestId('pair-approve-btn')).toBeEnabled();
       await pageA.getByTestId('pair-approve-btn').click();
+
+      await pageB.getByTestId('pair-join-sas-confirm-checkbox').check();
+      await expect(pageB.getByTestId('pair-join-check-btn')).toBeEnabled();
 
       // Complete joiner approval & sync on Device B
       await expect(pageA.getByTestId('pair-initiator-panel')).toHaveCount(0);
@@ -438,6 +446,134 @@ test.describe('Phase 2D — Sync & Devices UI', () => {
           fullPage: false,
         });
       }
+    }
+  });
+
+  test('Phase 2E/2F: displays M10 re-pair banner safely, preserves local books, checks recovery, and supports whitespace-padded pairing code paste (F11)', async ({
+    browser,
+    baseURL,
+  }) => {
+    const appOrigin = new URL(baseURL ?? 'http://127.0.0.1:4173').origin;
+    const relay = await startLocalRelay(appOrigin);
+
+    const ctxA = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const ctxB = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const pageA = await ctxA.newPage();
+    const pageB = await ctxB.newPage();
+
+    try {
+      await pageB.goto(`${appOrigin}/#/settings`, { waitUntil: 'networkidle' });
+      // F11: pasting a 12-char pairing code with extra whitespace around hyphens must NOT truncate at 16 chars
+      const paddedCode = 'K7M2 - 9P4R - 3X8W';
+      const joinInput = pageB.getByTestId('pair-join-code-input');
+      await joinInput.fill(paddedCode);
+      expect(await joinInput.inputValue()).toBe(paddedCode);
+
+      // Pair A and B legitimately via UI so B has real IndexedDB CryptoKeys and relay group state
+      await pageA.goto(`${appOrigin}/#/settings`, { waitUntil: 'networkidle' });
+      await pageA.getByTestId('sync-relay-url-input').fill(relay.url);
+      await pageB.getByTestId('sync-relay-url-input').fill(relay.url);
+
+      // Import a local TXT book with a personal note on B that MUST survive re-pair/unlink
+      await pageB.goto(`${appOrigin}/#/library`, { waitUntil: 'networkidle' });
+      await pageB.getByRole('button', { name: 'Import Book', exact: true }).first().click();
+      await pageB.locator('input[type="file"][accept*=".txt"]').setInputFiles({
+        name: 'Safe Recovery Book.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('Chapter 1\nLocal text that must survive recovery.', 'utf8'),
+      });
+      await expect(pageB.getByRole('button', { name: 'Read now' })).toBeVisible();
+      await pageB.getByRole('button', { name: 'Close import dialog' }).click();
+      await pageB.goto(`${appOrigin}/#/settings`, { waitUntil: 'networkidle' });
+      await pageB.getByTestId('sync-relay-url-input').fill(relay.url);
+
+      await pageA.getByTestId('pair-generate-btn').click();
+      await expect(pageA.getByTestId('pair-generated-code')).toBeVisible();
+      const pairCode = (await pageA.getByTestId('pair-generated-code').innerText()).trim();
+      await pageB.getByTestId('pair-join-code-input').fill(pairCode);
+      await pageB.getByTestId('pair-claim-btn').click();
+      await expect(pageB.getByTestId('pair-joiner-sas-panel')).toBeVisible();
+      await pageA.getByTestId('pair-check-status-btn').click();
+      await expect(pageA.getByTestId('pair-sas-code-a')).toBeVisible({ timeout: 10_000 });
+      await expect(pageB.getByTestId('pair-sas-code-b')).toBeVisible({ timeout: 10_000 });
+      await pageA.getByTestId('pair-sas-confirm-checkbox').check();
+      await pageA.getByTestId('pair-approve-btn').click();
+      await pageB.getByTestId('pair-join-sas-confirm-checkbox').check();
+      await pageB.getByTestId('pair-join-check-btn').click();
+      await expect(pageB.getByTestId('sync-status-badge')).toHaveAttribute('data-sync-status', 'synced', {
+        timeout: 10_000,
+      });
+
+      // F4 UI check: while already paired, joiner input is disabled with clear explanation
+      await expect(pageB.getByTestId('pair-already-paired-note')).toBeVisible();
+      await expect(pageB.getByTestId('pair-join-code-input')).toBeDisabled();
+
+      // Advance group key epoch on relay to 2 (without delivering a rotation packet to B)
+      // and mark B in `re_pair_required` in IndexedDB to test the M10 recovery UI flow end-to-end.
+      relay.harness.raw.prepare('UPDATE groups SET current_key_epoch = 2').run();
+      await pageB.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const req = indexedDB.open('imthereader-library');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction('syncState', 'readwrite');
+          const store = tx.objectStore('syncState');
+          const getReq = store.get('local');
+          getReq.onsuccess = () => {
+            const cur = getReq.result;
+            store.put({
+              ...cur,
+              repairRequired: true,
+              repairReason: 'Re-pair required to resume sync',
+              repairDetectedAt: Date.now(),
+              lastKnownServerEpoch: 2,
+              lastError: 'Re-pair required to resume sync',
+            });
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      });
+
+      await pageB.reload({ waitUntil: 'networkidle' });
+      const banner = pageB.getByTestId('sync-repair-banner');
+      await expect(banner).toBeVisible();
+      await expect(banner).toContainText('Re-pair required to resume sync');
+      await expect(banner).toContainText(/local books, notes, highlights, bookmarks, and reading progress remain completely safe/i);
+      await expect(pageB.getByTestId('sync-status-badge')).toHaveAttribute(
+        'data-sync-status',
+        're_pair_required'
+      );
+
+      // Clicking "Check for Recovery" while still behind epoch MUST keep the banner visible
+      let pullSeen = false;
+      pageB.on('request', (req) => {
+        if (req.url().includes('/v1/sync/pull')) pullSeen = true;
+      });
+      await pageB.getByTestId('sync-check-recovery-btn').click();
+      await expect.poll(() => pullSeen, { timeout: 5_000 }).toBe(true);
+      await expect(banner).toBeVisible();
+
+      // Clicking "Unlink & Re-pair" opens confirmation; cancelling does NOT unlink or delete data
+      await pageB.getByTestId('sync-repair-unlink-btn').click();
+      const dialog = pageB.getByRole('alertdialog', { name: 'Confirm unlink device' });
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await expect(banner).toBeVisible();
+
+      // Confirming unlink clears sync state while keeping the local TXT book completely intact
+      await pageB.getByTestId('sync-repair-unlink-btn').click();
+      await pageB.getByTestId('sync-confirm-unlink-btn').click();
+      await expect(banner).toHaveCount(0);
+      await pageB.goto(`${appOrigin}/#/library`, { waitUntil: 'networkidle' });
+      await expect(pageB.getByText('Safe Recovery Book')).toBeVisible();
+    } finally {
+      await ctxA.close();
+      await ctxB.close();
+      await relay.close();
     }
   });
 });

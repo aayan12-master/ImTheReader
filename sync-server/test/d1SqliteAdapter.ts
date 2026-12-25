@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type {
@@ -125,11 +125,13 @@ export interface TestD1Harness {
 export function createTestD1(): TestD1Harness {
   const raw = new DatabaseSync(':memory:');
   raw.exec('PRAGMA foreign_keys = ON;');
-  const migrationSql = readFileSync(
-    join(import.meta.dirname, '..', 'migrations', '0001_init.sql'),
-    'utf8'
-  );
-  raw.exec(migrationSql);
+  const migrationsDir = join(import.meta.dirname, '..', 'migrations');
+  const migrationFiles = readdirSync(migrationsDir)
+    .filter((name) => name.endsWith('.sql'))
+    .sort();
+  for (const file of migrationFiles) {
+    raw.exec(readFileSync(join(migrationsDir, file), 'utf8'));
+  }
 
   let queries = 0;
 

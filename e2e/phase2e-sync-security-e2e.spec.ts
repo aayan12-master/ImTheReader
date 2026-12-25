@@ -196,16 +196,22 @@ test.describe('Phase 2E — Two-Profile Sync, Zero-Leak Wire & SW Audit', () => 
       await pageB.getByTestId('sync-device-name-input').fill('Profile B Mobile');
       await pageB.getByTestId('pair-join-code-input').fill(pairCode);
       await pageB.getByTestId('pair-claim-btn').click();
-      const sasB = ((await pageB.getByTestId('pair-sas-code-b').textContent()) ?? '').trim();
+      await expect(pageB.getByTestId('pair-joiner-sas-panel')).toBeVisible();
 
+      // Complete commit-before-reveal exchange before SAS codes appear
       await pageA.getByTestId('pair-check-status-btn').click();
+      await expect(pageB.getByTestId('pair-sas-code-b')).toBeVisible({ timeout: 10_000 });
+      const sasB = ((await pageB.getByTestId('pair-sas-code-b').textContent()) ?? '').trim();
+      await expect(pageA.getByTestId('pair-sas-code-a')).toBeVisible({ timeout: 10_000 });
       const sasA = ((await pageA.getByTestId('pair-sas-code-a').textContent()) ?? '').trim();
       expect(sasA).toBe(sasB);
+      await expect(pageB.getByTestId('pair-join-check-btn')).toBeDisabled();
       await pageA.getByTestId('pair-sas-confirm-checkbox').check();
       await pageA.getByTestId('pair-approve-btn').click();
       await expect(pageA.getByTestId('pair-initiator-panel')).toHaveCount(0);
 
-      // Complete initial sync on Profile B -> receives Missing Local Book!
+      // Confirm SAS on Profile B and complete initial sync -> receives Missing Local Book!
+      await pageB.getByTestId('pair-join-sas-confirm-checkbox').check();
       await pageB.getByTestId('pair-join-check-btn').click();
       await expect(pageB.getByTestId('sync-status-badge')).toHaveText('Synced');
       await expect(pageB.getByTestId('sync-missing-books-count')).toHaveText('1');

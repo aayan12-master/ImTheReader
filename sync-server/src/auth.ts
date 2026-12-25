@@ -1,4 +1,5 @@
 import {
+  LAST_SEEN_THROTTLE_MS,
   NONCE_TTL_MS,
   RATE_LIMIT_WINDOW_MS,
   REQUEST_CLOCK_SKEW_MS,
@@ -176,10 +177,14 @@ export async function authenticateMemberDevice(params: {
     throw new ApiError(401, 'invalid_signature', 'Request signature verification failed.');
   }
 
-  await consumeNonce(params.env.DB, headers.deviceId, headers.nonce, params.nowMs);
+  await consumeNonce(params.env.DB, `member:${headers.deviceId}`, headers.nonce, params.nowMs);
 
-  await params.env.DB.prepare('UPDATE devices SET last_seen_at = ? WHERE device_id = ?')
-    .bind(params.nowMs, row.device_id)
+  // Conditional DB-side throttle avoids write amplification on bursty sync traffic
+  // without caching stale auth/revocation state in memory.
+  await params.env.DB.prepare(
+    'UPDATE devices SET last_seen_at = ? WHERE device_id = ? AND last_seen_at <= ?'
+  )
+    .bind(params.nowMs, row.device_id, params.nowMs - LAST_SEEN_THROTTLE_MS)
     .run();
 
   return {
@@ -192,19 +197,49 @@ export async function authenticateMemberDevice(params: {
   };
 }
 
+function isExplicitDevOrTestEnv(env: Env): boolean {
+  const envName = env.ENVIRONMENT?.trim().toLowerCase();
+  return envName === 'development' || envName === 'test';
+}
+
 function getRateLimitSalt(env: Env): string {
   const configured = env.RATE_LIMIT_SALT?.trim();
   if (configured && configured.length >= 16) {
     return configured;
   }
-  if (env.ENVIRONMENT === 'production') {
+  if (isExplicitDevOrTestEnv(env)) {
+    return 'dev-only-non-production-salt-do-not-use-in-prod';
+  }
+  throw new ApiError(
+    500,
+    'server_misconfigured',
+    'RATE_LIMIT_SALT secret must be configured (>= 16 characters).'
+  );
+}
+
+/**
+ * Derives the D1 storage lookup key using a server-side secret HMAC so a D1-only
+ * dump cannot brute-force pairing lookup IDs offline.
+ * When `PAIRING_LOOKUP_SECRET` is configured (non-empty), it must be >= 16 chars
+ * or the Worker fails closed (`500 server_misconfigured`) — never silently falling
+ * back to `RATE_LIMIT_SALT`. When omitted/empty, falls back to the validated
+ * `RATE_LIMIT_SALT` with strict domain separation.
+ */
+export async function derivePairingStorageLookupId(
+  clientLookupId: string,
+  env: Env
+): Promise<string> {
+  const dedicatedRaw = env.PAIRING_LOOKUP_SECRET;
+  const dedicated = typeof dedicatedRaw === 'string' ? dedicatedRaw.trim() : '';
+  if (dedicated.length > 0 && dedicated.length < 16) {
     throw new ApiError(
       500,
       'server_misconfigured',
-      'RATE_LIMIT_SALT secret must be configured in production.'
+      'PAIRING_LOOKUP_SECRET must be at least 16 characters when configured.'
     );
   }
-  return 'dev-only-non-production-salt-do-not-use-in-prod';
+  const secret = dedicated.length >= 16 ? dedicated : getRateLimitSalt(env);
+  return hmacSha256Hex(secret, `imthereader-pair-lookup-storage-v2:${clientLookupId}`);
 }
 
 export async function getHashedClientKey(

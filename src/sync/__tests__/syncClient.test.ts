@@ -10,7 +10,16 @@ import {
 } from '../prefJournal';
 import { buildSyncSessionIdForLocal, createBookNotesSyncOp } from '../syncEngine';
 import { normalizeRelayBaseUrl, RelayTransport } from '../transport';
-import { generateDeviceIdentityKeys, verifySyncRequestSignature } from '../crypto';
+import {
+  canonicalizeKeyRotationMessage,
+  generateDeviceIdentityKeys,
+  generateSyncGroupKey,
+  normalizeKeyRotationBundles,
+  signKeyRotationPayload,
+  verifyKeyRotationSignature,
+  verifySyncRequestSignature,
+  wrapSyncKeyForEpochRotation,
+} from '../crypto';
 
 function createMemStorage(): SyncKeyValueStorage {
   const map = new Map<string, string>();
@@ -184,5 +193,148 @@ describe('Phase 2C Client Sync Utilities', () => {
       overs
     );
     expect(op).toBeNull();
+  });
+
+  it('signs and verifies canonical key-rotation payloads and rejects tampering or invalid keys', async () => {
+    const sender = await generateDeviceIdentityKeys();
+    const attacker = await generateDeviceIdentityKeys();
+    const peer = await generateDeviceIdentityKeys();
+    const newSyncKey = await generateSyncGroupKey();
+
+    const bundleB = await wrapSyncKeyForEpochRotation({
+      newSyncKey,
+      peerIdentityEcdhPubJwk: peer.ecdhPublicJwk,
+      fromDeviceId: 'dev-sender',
+      toDeviceId: 'dev-peer-b',
+      newKeyEpoch: 2,
+    });
+    const bundleC = await wrapSyncKeyForEpochRotation({
+      newSyncKey,
+      peerIdentityEcdhPubJwk: peer.ecdhPublicJwk,
+      fromDeviceId: 'dev-sender',
+      toDeviceId: 'dev-peer-c',
+      newKeyEpoch: 2,
+    });
+
+    const fields = {
+      groupId: 'grp-h1-test-1234',
+      senderDeviceId: 'dev-sender',
+      opId: 'op-rot-h1-1',
+      deviceSeq: 7,
+      hlc: '1766500000000-00001-dev-sender',
+      oldKeyEpoch: 1,
+      newKeyEpoch: 2,
+      bundles: { 'dev-peer-c': bundleC, 'dev-peer-b': bundleB },
+    };
+
+    // Canonical serialization is invariant to object key insertion order.
+    const reordered = {
+      ...fields,
+      bundles: { 'dev-peer-b': bundleB, 'dev-peer-c': bundleC },
+    };
+    expect(canonicalizeKeyRotationMessage(fields)).toBe(
+      canonicalizeKeyRotationMessage(reordered)
+    );
+
+    const sig = await signKeyRotationPayload({
+      privateKey: sender.signPrivateKey,
+      fields,
+    });
+
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: sender.signPublicJwk,
+        signatureBase64: sig,
+        fields: reordered,
+      })
+    ).toBe(true);
+
+    // Reject missing/malformed signatures, wrong key, and private JWK fields
+    expect(
+      await verifyKeyRotationSignature({ publicJwk: sender.signPublicJwk, signatureBase64: undefined, fields })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({ publicJwk: sender.signPublicJwk, signatureBase64: 'not-base64!!!', fields })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({ publicJwk: attacker.signPublicJwk, signatureBase64: sig, fields })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: { ...sender.signPublicJwk, d: 'fake-private' },
+        signatureBase64: sig,
+        fields,
+      })
+    ).toBe(false);
+
+    // Reject tampered group, sender, epoch, opId, or bundle ciphertext
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: sender.signPublicJwk,
+        signatureBase64: sig,
+        fields: { ...fields, groupId: 'grp-other-9999' },
+      })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: sender.signPublicJwk,
+        signatureBase64: sig,
+        fields: { ...fields, senderDeviceId: 'dev-spoofed' },
+      })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: sender.signPublicJwk,
+        signatureBase64: sig,
+        fields: { ...fields, newKeyEpoch: 3 },
+      })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: sender.signPublicJwk,
+        signatureBase64: sig,
+        fields: { ...fields, oldKeyEpoch: 2 },
+      })
+    ).toBe(false);
+    expect(
+      await verifyKeyRotationSignature({
+        publicJwk: sender.signPublicJwk,
+        signatureBase64: sig,
+        fields: {
+          ...fields,
+          bundles: {
+            ...fields.bundles,
+            'dev-peer-b': { ...bundleB, ciphertext: `${bundleB.ciphertext.slice(0, -4)}AAAA` },
+          },
+        },
+      })
+    ).toBe(false);
+
+    // Reject bundles embedding private key material `d`
+    expect(
+      normalizeKeyRotationBundles({
+        'dev-peer-b': {
+          ...bundleB,
+          ephemeralPubJwk: { ...bundleB.ephemeralPubJwk, d: 'should-fail' },
+        },
+      })
+    ).toBeNull();
+
+    // F12: Reject bundles declaring private key_ops on ephemeralPubJwk
+    expect(
+      normalizeKeyRotationBundles({
+        'dev-peer-b': {
+          ...bundleB,
+          ephemeralPubJwk: { ...bundleB.ephemeralPubJwk, key_ops: ['deriveBits'] },
+        },
+      })
+    ).toBeNull();
+
+    // F12: Reject bundles where recipient map key does not match bundle.toDeviceId
+    expect(
+      normalizeKeyRotationBundles({
+        'dev-other-peer': bundleB,
+      })
+    ).toBeNull();
   });
 });

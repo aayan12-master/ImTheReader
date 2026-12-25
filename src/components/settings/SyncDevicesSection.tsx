@@ -21,6 +21,7 @@ import type {
   PendingInitiatorPairing,
   PendingJoinerPairing,
 } from '../../sync/syncEngine';
+import { RelayHttpError } from '../../sync/transport';
 import type { SyncConflictRecord, SyncStatus } from '../../types/sync';
 import { formatRelativeTime } from '../../utils/format';
 
@@ -69,6 +70,12 @@ function getStatusMeta(status: SyncStatus): {
         className:
           'border-[var(--site-orange)]/45 bg-[var(--site-orange)]/10 text-[var(--site-ink)]',
       };
+    case 're_pair_required':
+      return {
+        label: 'Re-pair required',
+        className:
+          'border-[var(--site-orange)]/70 bg-[var(--site-orange)]/15 text-[var(--site-ink)]',
+      };
     case 'error':
       return {
         label: 'Sync error',
@@ -115,6 +122,7 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
     cancelPairing,
     claimPairingAsJoiner,
     pollJoinerPairingResult,
+    getPendingJoinerPairing,
     revokeDevice,
     unlinkLocalDevice,
     setSyncEnabled,
@@ -141,6 +149,7 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
   const [joinPairing, setJoinPairing] =
     useState<PendingJoinerPairing | null>(null);
   const [sasConfirmed, setSasConfirmed] = useState(false);
+  const [joinSasConfirmed, setJoinSasConfirmed] = useState(false);
   const [clockTick, setClockTick] = useState(() => Date.now());
 
   // Device management confirmations
@@ -189,38 +198,107 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
     return () => window.clearInterval(id);
   }, [initPairing, joinPairing]);
 
-  // Gentle auto-poll during active pairing (stops cleanly once claimed/approved/expired)
+  // Gentle auto-poll during active pairing (stops cleanly once SAS is ready/claimed/approved/expired,
+  // and immediately surfaces fatal/tampering errors or repeated transient errors — F6).
+  const [initPollHalted, setInitPollHalted] = useState(false);
+  const [joinPollHalted, setJoinPollHalted] = useState(false);
+  const initPollFailCountRef = useRef(0);
+  const joinPollFailCountRef = useRef(0);
+
   useEffect(() => {
-    if (!initPairing || initPairing.status !== 'waiting') return;
+    if (!initPairing) {
+      setInitPollHalted(false);
+      initPollFailCountRef.current = 0;
+    }
+  }, [initPairing]);
+
+  useEffect(() => {
+    if (!joinPairing) {
+      setJoinPollHalted(false);
+      joinPollFailCountRef.current = 0;
+    }
+  }, [joinPairing]);
+
+  useEffect(() => {
+    if (
+      !initPairing ||
+      initPollHalted ||
+      (initPairing.status === 'claimed' && initPairing.sasCode)
+    ) {
+      return;
+    }
     const id = window.setInterval(() => {
       void pollInitiatorPairingStatus()
         .then((next) => {
+          initPollFailCountRef.current = 0;
           setInitPairing(next);
           if (next.status === 'expired') {
             setSasConfirmed(false);
+            setInitPollHalted(true);
             setSectionError('Pairing code expired. Generate a new code.');
           }
         })
-        .catch(() => undefined);
-    }, 2500);
+        .catch((err) => {
+          const isTransient = err instanceof RelayHttpError && err.isRetryable;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Unable to check pairing status.';
+          if (!isTransient) {
+            setInitPollHalted(true);
+            setSasConfirmed(false);
+            setSectionError(msg);
+          } else {
+            initPollFailCountRef.current += 1;
+            if (initPollFailCountRef.current >= 2) {
+              setSectionError(`Connection issue while checking pairing status: ${msg}`);
+            }
+          }
+        });
+    }, 1500);
     return () => window.clearInterval(id);
-  }, [initPairing, pollInitiatorPairingStatus]);
+  }, [initPairing, initPollHalted, pollInitiatorPairingStatus]);
 
   useEffect(() => {
-    if (!joinPairing) return;
+    if (!joinPairing || joinPollHalted || joinPairing.sasCode) return;
     const id = window.setInterval(() => {
       void pollJoinerPairingResult()
         .then((res) => {
-          if (res === 'approved') {
+          joinPollFailCountRef.current = 0;
+          if (res === 'sas_ready') {
+            const updated = getPendingJoinerPairing();
+            if (updated) setJoinPairing(updated);
+          } else if (res === 'approved') {
             setJoinPairing(null);
+            setJoinSasConfirmed(false);
             setJoinCode('');
             onNotify('Device paired and initial sync completed.', 'success');
           }
         })
-        .catch(() => undefined);
-    }, 2500);
+        .catch((err) => {
+          const isTransient = err instanceof RelayHttpError && err.isRetryable;
+          const msg =
+            err instanceof Error ? err.message : 'Unable to complete pairing.';
+          if (!isTransient) {
+            setJoinPollHalted(true);
+            setJoinSasConfirmed(false);
+            setSectionError(msg);
+          } else {
+            joinPollFailCountRef.current += 1;
+            if (joinPollFailCountRef.current >= 2) {
+              setSectionError(`Connection issue while checking pairing result: ${msg}`);
+            }
+          }
+        });
+    }, 1500);
     return () => window.clearInterval(id);
-  }, [joinPairing, pollJoinerPairingResult, onNotify]);
+  }, [
+    joinPairing,
+    joinPollHalted,
+    pollJoinerPairingResult,
+    getPendingJoinerPairing,
+    onNotify,
+  ]);
 
   const unresolvedConflicts = useMemo(
     () => conflicts.filter((c) => !c.resolved),
@@ -299,6 +377,8 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
         serverUrl: relayUrl,
         deviceName: localNameDraft.trim() || undefined,
       });
+      setInitPollHalted(false);
+      initPollFailCountRef.current = 0;
       setInitPairing(session);
       setJoinPairing(null);
     } catch (err) {
@@ -358,6 +438,7 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
       setInitPairing(null);
       setJoinPairing(null);
       setSasConfirmed(false);
+      setJoinSasConfirmed(false);
     } finally {
       setBusyAction(null);
     }
@@ -367,12 +448,15 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
     e.preventDefault();
     setBusyAction('pair-claim');
     setSectionError(null);
+    setJoinSasConfirmed(false);
     try {
       const session = await claimPairingAsJoiner({
         serverUrl: relayUrl,
         code: joinCode,
         deviceName: localNameDraft.trim() || undefined,
       });
+      setJoinPollHalted(false);
+      joinPollFailCountRef.current = 0;
       setJoinPairing(session);
       setInitPairing(null);
     } catch (err) {
@@ -389,9 +473,15 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
     setBusyAction('join-poll');
     setSectionError(null);
     try {
-      const res = await pollJoinerPairingResult();
-      if (res === 'approved') {
+      const res = await pollJoinerPairingResult({
+        sasConfirmed: joinPairing.sasCode ? joinSasConfirmed : false,
+      });
+      if (res === 'sas_ready') {
+        const updated = getPendingJoinerPairing();
+        if (updated) setJoinPairing(updated);
+      } else if (res === 'approved') {
         setJoinPairing(null);
+        setJoinSasConfirmed(false);
         setJoinCode('');
         await refreshSyncState();
         onNotify('Device paired and synced successfully.', 'success');
@@ -690,8 +780,54 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
         </div>
       )}
 
+      {/* Re-pair Required Recovery Banner (M10) */}
+      {(statusSnapshot.repairRequired || statusSnapshot.status === 're_pair_required') && (
+        <div
+          role="alert"
+          data-testid="sync-repair-banner"
+          className="rounded-xl border border-[var(--site-orange)]/65 bg-[var(--site-orange)]/15 p-4 text-xs text-[var(--site-ink)] space-y-2.5"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="h-4 w-4 shrink-0 mt-0.5 text-[var(--site-orange)]"
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-semibold">Re-pair required to resume sync</p>
+              <p className="text-[var(--site-charcoal)] leading-relaxed">
+                This device missed an encryption-key update while offline beyond
+                the relay retention window. Sync is paused so old-epoch updates
+                are not retried. Your local books, notes, highlights, bookmarks,
+                and reading progress remain completely safe on this device.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2 pl-6">
+            <button
+              type="button"
+              data-testid="sync-check-recovery-btn"
+              onClick={() => void handleSyncNow()}
+              disabled={busyAction === 'sync'}
+              className="rounded-lg border border-[var(--site-border-strong)] bg-[var(--site-surface)] px-3 py-1.5 min-h-[38px] text-xs font-medium text-[var(--site-ink)] hover:bg-[var(--site-hover)]"
+            >
+              Check for Recovery
+            </button>
+            <button
+              type="button"
+              data-testid="sync-repair-unlink-btn"
+              onClick={() => setConfirmUnlink(true)}
+              className="rounded-lg bg-[var(--site-ink)] text-[var(--site-surface)] px-3 py-1.5 min-h-[38px] text-xs font-medium hover:opacity-90"
+            >
+              Unlink &amp; Re-pair
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Error / Retry Banner */}
-      {(sectionError || statusSnapshot.lastError) && (
+      {!statusSnapshot.repairRequired &&
+        statusSnapshot.status !== 're_pair_required' &&
+        (sectionError || statusSnapshot.lastError) && (
         <div
           role="alert"
           data-testid="sync-error-banner"
@@ -791,14 +927,17 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
                     {initPairing.code}
                   </p>
 
-                  {initPairing.status === 'waiting' && (
+                  {(initPairing.status === 'waiting' ||
+                    (initPairing.status === 'claimed' && !initPairing.sasCode)) && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--site-charcoal)]">
                       <span className="inline-flex items-center gap-1.5">
                         <Loader2
                           className="h-3.5 w-3.5 animate-spin"
                           aria-hidden="true"
                         />
-                        Waiting for device to enter code…
+                        {initPairing.status === 'waiting'
+                          ? 'Waiting for device to enter code…'
+                          : 'Completing cryptographic verification…'}
                       </span>
                       <button
                         type="button"
@@ -904,57 +1043,101 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
                 Enter Pairing Code
               </h3>
               <p className="text-xs leading-relaxed text-[var(--site-muted)]">
-                Enter the 8-character code displayed on your already-paired
+                Enter the 12-character code displayed on your already-paired
                 device to join its encrypted sync group.
               </p>
 
               {!joinPairing ? (
-                <label className="block space-y-1 text-xs pt-1">
-                  <span className="font-medium text-[var(--site-charcoal)]">
-                    Pairing Code
-                  </span>
-                  <input
-                    type="text"
-                    value={joinCode}
-                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                    placeholder="K7M2-9P4R"
-                    maxLength={12}
-                    data-testid="pair-join-code-input"
-                    className="w-full min-h-[44px] rounded-xl border border-[var(--site-border-strong)] bg-[var(--site-surface)] px-3 py-2 font-mono text-base sm:text-sm uppercase tracking-[0.14em]"
-                  />
-                </label>
+                <div className="space-y-1.5 pt-1">
+                  {statusSnapshot.paired && (
+                    <p
+                      data-testid="pair-already-paired-note"
+                      className="text-[11px] text-[var(--site-charcoal)]"
+                    >
+                      This device is already paired. Unlink it below before
+                      joining a different sync group.
+                    </p>
+                  )}
+                  <label className="block space-y-1 text-xs">
+                    <span className="font-medium text-[var(--site-charcoal)]">
+                      Pairing Code
+                    </span>
+                    <input
+                      type="text"
+                      value={joinCode}
+                      onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                      placeholder="K7M2-9P4R-3X8W"
+                      maxLength={32}
+                      disabled={statusSnapshot.paired}
+                      data-testid="pair-join-code-input"
+                      className="w-full min-h-[44px] rounded-xl border border-[var(--site-border-strong)] bg-[var(--site-surface)] px-3 py-2 font-mono text-base sm:text-sm uppercase tracking-[0.14em] disabled:opacity-50"
+                    />
+                  </label>
+                </div>
               ) : (
                 <div
                   data-testid="pair-joiner-sas-panel"
                   className="mt-2 rounded-xl border border-[var(--site-terracotta)]/50 bg-[var(--site-surface)] p-3.5 space-y-2.5"
                 >
-                  <p className="text-xs font-semibold">
-                    Confirm this 6-digit code on your other device
-                  </p>
-                  <p
-                    data-testid="pair-sas-code-b"
-                    className="font-mono text-xl font-semibold tracking-[0.28em] text-center py-1"
-                  >
-                    {joinPairing.sasCode}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--site-charcoal)]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Loader2
-                        className="h-3.5 w-3.5 animate-spin"
-                        aria-hidden="true"
-                      />
-                      Waiting for approval…
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="pair-join-check-btn"
-                      onClick={() => void handleCheckJoinResult()}
-                      disabled={busyAction === 'join-poll'}
-                      className="rounded-lg border border-[var(--site-border-strong)] px-2.5 py-1.5 min-h-[36px] text-xs font-medium hover:bg-[var(--site-hover)]"
-                    >
-                      Check approval
-                    </button>
-                  </div>
+                  {joinPairing.sasCode ? (
+                    <>
+                      <p className="text-xs font-semibold">
+                        Confirm this 6-digit code on your other device
+                      </p>
+                      <p
+                        data-testid="pair-sas-code-b"
+                        className="font-mono text-xl font-semibold tracking-[0.28em] text-center py-1"
+                      >
+                        {joinPairing.sasCode}
+                      </p>
+                      <label className="flex items-start gap-2 text-xs cursor-pointer">
+                        <input
+                          type="checkbox"
+                          data-testid="pair-join-sas-confirm-checkbox"
+                          checked={joinSasConfirmed}
+                          onChange={(e) => setJoinSasConfirmed(e.target.checked)}
+                          className="h-4 w-4 mt-0.5 accent-[#C4867B] shrink-0"
+                        />
+                        <span>
+                          I verified that both devices display the exact same
+                          6-digit code.
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        data-testid="pair-join-check-btn"
+                        disabled={!joinSasConfirmed || busyAction === 'join-poll'}
+                        onClick={() => void handleCheckJoinResult()}
+                        className="w-full justify-center inline-flex items-center gap-1.5 rounded-xl bg-[var(--site-ink)] text-[var(--site-surface)] px-4 py-2.5 min-h-[44px] text-xs font-medium hover:opacity-90 disabled:opacity-45"
+                      >
+                        <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                        <span>
+                          {busyAction === 'join-poll'
+                            ? 'Completing…'
+                            : 'Confirm & Join'}
+                        </span>
+                      </button>
+                    </>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--site-charcoal)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2
+                          className="h-3.5 w-3.5 animate-spin"
+                          aria-hidden="true"
+                        />
+                        Exchanging secure commitments…
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="pair-join-check-btn"
+                        onClick={() => void handleCheckJoinResult()}
+                        disabled={busyAction === 'join-poll'}
+                        className="rounded-lg border border-[var(--site-border-strong)] px-2.5 py-1.5 min-h-[36px] text-xs font-medium hover:bg-[var(--site-hover)]"
+                      >
+                        Check status
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleCancelPairing()}
@@ -971,8 +1154,9 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
                 type="submit"
                 data-testid="pair-claim-btn"
                 disabled={
+                  statusSnapshot.paired ||
                   !relayUrl.trim() ||
-                  joinCode.trim().length < 8 ||
+                  joinCode.replace(/[\s-]+/g, '').length < 12 ||
                   busyAction === 'pair-claim'
                 }
                 className="w-full sm:w-auto self-start justify-center inline-flex items-center gap-2 rounded-xl border border-[var(--site-terracotta)]/50 bg-[var(--site-surface)] px-4 py-2.5 min-h-[44px] text-xs font-medium hover:bg-[var(--site-hover)] disabled:opacity-50"

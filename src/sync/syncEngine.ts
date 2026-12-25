@@ -8,20 +8,34 @@ import type {
   ReadingSession,
 } from '../types';
 import {
+  PAIRING_PROTOCOL_VERSION,
   SYNC_MAX_DESCRIPTION_CHARS,
   SYNC_MAX_NOTE_BYTES,
   SYNC_MAX_QUOTE_CHARS,
+  SYNC_RETENTION_TTL_MS,
+  type DeviceRosterEntry,
   type EncryptedSyncPacket,
   type PairedDeviceRecord,
+  type PairingRevealA,
+  type PairingTranscriptFields,
+  type PendingEpochRotationRecord,
   type SyncEntityHlcIndex,
   type SyncOperationPayload,
   type SyncPendingBookRecord,
   type SyncStateRecord,
   type SyncStatus,
   type SyncTombstoneRecord,
+  type WrappedKeyBundle,
 } from '../types/sync';
 import {
+  areSameCanonicalPublicP256Jwks,
+  canonicalizePairingRevealAMessage,
+  canonicalizePairingTranscript,
+  computeDeviceRosterDigest,
+  computePairingCommitA,
+  computePairingCommitB,
   computePairingLookupId,
+  computePairingTranscriptHash,
   decryptSyncPayload,
   derivePairingSasCode,
   derivePairingWrapKey,
@@ -29,10 +43,21 @@ import {
   generateDeviceIdentityKeys,
   generateEphemeralEcdhKeyPair,
   generatePairingCode,
+  generatePairingNonce,
   generateSyncGroupKey,
-  signSyncRequest,
+  normalizeKeyRotationBundles,
+  sanitizePublicP256Jwk,
+  sha256Hex,
+  signCanonicalMessage,
+  signDeviceMetaPayload,
+  signDeviceRosterPayload,
+  signKeyRotationPayload,
   unwrapSyncKeyForEpochRotation,
   unwrapSyncKeyWithKey,
+  verifyCanonicalSignature,
+  verifyDeviceMetaSignature,
+  verifyDeviceRosterSignature,
+  verifyKeyRotationSignature,
   wrapSyncKeyForEpochRotation,
   wrapSyncKeyWithKey,
 } from './crypto';
@@ -71,6 +96,9 @@ import type { SyncStoreDriver } from './idbSyncDriver';
 const BACKOFF_STEPS_MS = [5_000, 15_000, 45_000, 120_000, 300_000];
 const PUSH_BATCH_SIZE = 25;
 const MAX_PULL_PAGES_PER_CYCLE = 20;
+const MAX_RETAINED_PREVIOUS_SYNC_KEYS = 5;
+const APPLIED_OPS_PRUNE_AGE_MS = SYNC_RETENTION_TTL_MS * 2; // 60d (2x relay 30d packet TTL)
+const APPLIED_OPS_PRUNE_BATCH = 200;
 const textEncoder = new TextEncoder();
 
 export interface PendingInitiatorPairing {
@@ -80,10 +108,14 @@ export interface PendingInitiatorPairing {
   lookupId: string;
   expiresAt: number;
   status: 'waiting' | 'claimed' | 'approved' | 'expired';
+  commitA: string;
   sasCode?: string;
   claimerDeviceId?: string;
   claimerPubSignJwk?: JsonWebKey;
+  claimerIdEcdhPubJwk?: JsonWebKey;
+  claimerCommitB?: string;
   claimerEPubJwk?: JsonWebKey;
+  revealASent?: boolean;
 }
 
 export interface PendingJoinerPairing {
@@ -91,10 +123,16 @@ export interface PendingJoinerPairing {
   serverUrl: string;
   code: string;
   lookupId: string;
+  groupId: string;
+  initiatorDeviceId: string;
   expiresAt: number;
-  sasCode: string;
-  initiatorEPubJwk: JsonWebKey;
+  commitA: string;
+  commitB: string;
+  sasCode?: string;
+  initiatorEPubJwk?: JsonWebKey;
+  initiatorIdEcdhPubJwk?: JsonWebKey;
   initiatorPubSignJwk: JsonWebKey;
+  revealBSent?: boolean;
 }
 
 export interface SyncStatusSnapshot {
@@ -110,6 +148,9 @@ export interface SyncStatusSnapshot {
   pendingOutboxCount: number;
   conflictCount: number;
   pendingBookCount: number;
+  repairRequired?: boolean;
+  repairReason?: string;
+  pendingRotationEpoch?: number;
   lastError?: string;
 }
 
@@ -134,6 +175,7 @@ export interface SyncResultSummary {
   skippedDuplicates: number;
   conflictsCreated: number;
   retentionGapTriggered: boolean;
+  repairRequired?: boolean;
   rotatedToEpoch?: number;
 }
 
@@ -435,6 +477,37 @@ function getKeyForEpoch(state: SyncStateRecord, epoch: number): CryptoKey | unde
   return state.previousSyncKeys?.[epoch];
 }
 
+function prunePreviousSyncKeys(
+  keys: Record<number, CryptoKey> | undefined,
+  replacedAt: Record<number, number> | undefined,
+  currentEpoch: number,
+  nowMs: number
+): {
+  previousSyncKeys: Record<number, CryptoKey>;
+  previousSyncKeyReplacedAt: Record<number, number>;
+} {
+  const outKeys: Record<number, CryptoKey> = {};
+  const outTimes: Record<number, number> = {};
+  if (!keys) {
+    return { previousSyncKeys: outKeys, previousSyncKeyReplacedAt: outTimes };
+  }
+  const cutoff = nowMs - SYNC_RETENTION_TTL_MS;
+  const kept = Object.keys(keys)
+    .map(Number)
+    .filter((ep) => Number.isSafeInteger(ep) && ep >= 1 && ep < currentEpoch)
+    .filter((ep) => {
+      const ts = replacedAt?.[ep];
+      return ts === undefined || ts > cutoff;
+    })
+    .sort((a, b) => b - a)
+    .slice(0, MAX_RETAINED_PREVIOUS_SYNC_KEYS);
+  for (const ep of kept) {
+    outKeys[ep] = keys[ep];
+    outTimes[ep] = replacedAt?.[ep] ?? nowMs;
+  }
+  return { previousSyncKeys: outKeys, previousSyncKeyReplacedAt: outTimes };
+}
+
 export class SyncEngine {
   readonly #store: SyncStoreDriver;
   readonly #storage: SyncKeyValueStorage | null;
@@ -454,14 +527,19 @@ export class SyncEngine {
     session: PendingInitiatorPairing;
     ephemeralPrivateKey: CryptoKey;
     ephemeralPublicJwk: JsonWebKey;
+    nonceA: string;
     syncKey: CryptoKey;
     groupId: string;
     keyEpoch: number;
+    transcriptHash?: string;
   } | null = null;
   #pendingJoinSession: {
     session: PendingJoinerPairing;
     ephemeralPrivateKey: CryptoKey;
     ephemeralPublicJwk: JsonWebKey;
+    nonceB: string;
+    transcriptHash?: string;
+    verifiedRevealA?: PairingRevealA;
   } | null = null;
 
   constructor(options: SyncEngineOptions) {
@@ -548,6 +626,8 @@ export class SyncEngine {
       computedStatus = 'waiting_for_device';
     } else if (!paired) {
       computedStatus = 'not_connected';
+    } else if (state.repairRequired) {
+      computedStatus = 're_pair_required';
     } else if (this.#activeSyncPromise) {
       computedStatus = 'synchronizing';
     } else if (!this.#isOnline() && pendingOutbox.length > 0) {
@@ -573,6 +653,9 @@ export class SyncEngine {
       pendingOutboxCount: pendingOutbox.length,
       conflictCount: conflicts.filter((c) => !c.resolved).length,
       pendingBookCount: pendingBooks.filter((p) => !p.libraryRemoved).length,
+      repairRequired: Boolean(state?.repairRequired),
+      repairReason: state?.repairReason,
+      pendingRotationEpoch: state?.pendingRotation?.newEpoch,
       lastError: state?.lastError,
     };
   }
@@ -681,9 +764,14 @@ export class SyncEngine {
 
   async enqueueDeviceMeta(
     state: SyncStateRecord,
-    extra?: { rosterSig?: string; roster?: Array<Record<string, unknown>> }
+    extra?: {
+      roster?: DeviceRosterEntry[];
+      rosterSig?: string;
+      rosterTimestampMs?: number;
+      rosterNonce?: string;
+    }
   ): Promise<void> {
-    if (!state.identitySignPublicJwk || !state.identityEcdhPublicJwk) return;
+    if (!state.groupId || !state.identitySignPublicJwk || !state.identityEcdhPublicJwk) return;
     await this.#store.enqueueLocalOps(
       [
         {
@@ -691,12 +779,23 @@ export class SyncEngine {
           entityId: state.deviceId,
           action: 'upsert',
           data: {
+            deviceMetaVersion: PAIRING_PROTOCOL_VERSION,
+            groupId: state.groupId,
             deviceId: state.deviceId,
             name: state.deviceName,
             identitySignPubJwk: state.identitySignPublicJwk,
             identityEcdhPubJwk: state.identityEcdhPublicJwk,
-            ...(extra?.rosterSig ? { rosterSig: extra.rosterSig } : {}),
-            ...(extra?.roster ? { roster: extra.roster } : {}),
+            ...(extra?.roster &&
+            extra.rosterSig &&
+            extra.rosterTimestampMs !== undefined &&
+            extra.rosterNonce
+              ? {
+                  roster: extra.roster,
+                  rosterSig: extra.rosterSig,
+                  rosterTimestampMs: extra.rosterTimestampMs,
+                  rosterNonce: extra.rosterNonce,
+                }
+              : {}),
           },
         },
       ],
@@ -780,7 +879,7 @@ export class SyncEngine {
     return ops.length;
   }
 
-  // --- Pairing Lifecycle (mandatory 6-digit SAS verification) ---
+  // --- Pairing Lifecycle (v2 commit-before-reveal + authenticated 6-digit SAS) ---
 
   async startPairingAsInitiator(params: {
     serverUrl: string;
@@ -793,11 +892,26 @@ export class SyncEngine {
       state = { ...state, deviceName: params.deviceName.trim().slice(0, 64) };
     }
 
+    if (state.groupId && !state.syncKey) {
+      throw new Error(
+        'Existing sync group state is incomplete (missing group key). Unlink this device before starting a new pairing.'
+      );
+    }
+
     const groupId = state.groupId ?? `grp-${crypto.randomUUID()}`;
     const syncKey = state.syncKey ?? (await generateSyncGroupKey());
     const code = generatePairingCode();
     const lookupId = await computePairingLookupId(code);
     const eph = await generateEphemeralEcdhKeyPair();
+    const nonceA = generatePairingNonce();
+    const commitA = await computePairingCommitA({
+      groupId,
+      initiatorDeviceId: state.deviceId,
+      pubSignA: state.identitySignPublicJwk!,
+      idEcdhPubA: state.identityEcdhPublicJwk!,
+      ePubA: eph.publicJwk,
+      nonceA,
+    });
     const transport = this.#createTransport(cleanUrl);
 
     const initRes = await transport.pairInit(
@@ -806,13 +920,18 @@ export class SyncEngine {
         signPrivateKey: state.identitySignPrivateKey!,
       },
       {
+        v: PAIRING_PROTOCOL_VERSION,
         lookupId,
         groupId,
-        ePubA: eph.publicJwk,
+        commitA,
         pubSignA: state.identitySignPublicJwk,
         ttlMs: params.ttlMs,
       }
     );
+
+    if (initRes.v !== PAIRING_PROTOCOL_VERSION || initRes.groupId !== groupId) {
+      throw new Error('Relay returned an incompatible or mismatched pairing initialization.');
+    }
 
     const nextState: SyncStateRecord = {
       ...state,
@@ -829,6 +948,8 @@ export class SyncEngine {
       name: nextState.deviceName,
       identitySignPubJwk: nextState.identitySignPublicJwk!,
       identityEcdhPubJwk: nextState.identityEcdhPublicJwk!,
+      identityEcdhVerified: true,
+      identityEcdhSource: 'self',
       pairedAt: this.#now(),
       isCurrentDevice: true,
     });
@@ -840,12 +961,15 @@ export class SyncEngine {
       lookupId,
       expiresAt: initRes.expiresAt,
       status: 'waiting',
+      commitA,
+      revealASent: false,
     };
 
     this.#pendingInitSession = {
       session,
       ephemeralPrivateKey: eph.privateKey,
       ephemeralPublicJwk: eph.publicJwk,
+      nonceA,
       syncKey,
       groupId: initRes.groupId,
       keyEpoch: initRes.currentKeyEpoch,
@@ -861,28 +985,133 @@ export class SyncEngine {
       throw new Error('No active pairing session on this device.');
     }
     const state = await this.#store.getState();
-    if (!state?.identitySignPrivateKey) {
+    if (!state?.identitySignPrivateKey || !state.identitySignPublicJwk) {
       throw new Error('Sync identity keys are unavailable.');
     }
 
     const transport = this.#createTransport(active.session.serverUrl);
-    const res = await transport.pairStatus(
-      { deviceId: state.deviceId, signPrivateKey: state.identitySignPrivateKey },
-      active.session.pairingId
-    );
+    const auth = {
+      deviceId: state.deviceId,
+      signPrivateKey: state.identitySignPrivateKey,
+    };
+    const res = await transport.pairStatus(auth, active.session.pairingId);
+    if (res.v !== PAIRING_PROTOCOL_VERSION || res.pairingId !== active.session.pairingId) {
+      throw new Error('Relay returned an invalid pairing status response.');
+    }
 
     active.session.status = res.status;
-    if (res.status === 'claimed' && res.ePubB && res.pubSignB && res.claimerDeviceId) {
-      const sasCode = await derivePairingSasCode({
-        ephemeralPrivateKey: active.ephemeralPrivateKey,
-        peerEphemeralPubJwk: res.ePubB,
-        initiatorPubJwk: active.ephemeralPublicJwk,
-        claimerPubJwk: res.ePubB,
-      });
-      active.session.sasCode = sasCode;
+    if (res.status === 'claimed' && res.claimerDeviceId && res.pubSignB && res.commitB) {
+      const cleanClaimerPubSign = sanitizePublicP256Jwk(res.pubSignB);
+      if (!cleanClaimerPubSign) {
+        throw new Error('Claimer signing public key is invalid.');
+      }
+      // Pin claimer identity & commitment strictly on first observation (reject substitution).
+      if (
+        active.session.claimerDeviceId &&
+        active.session.claimerDeviceId !== res.claimerDeviceId
+      ) {
+        throw new Error('Pairing claimer device ID changed unexpectedly — aborting.');
+      }
+      if (active.session.claimerCommitB && active.session.claimerCommitB !== res.commitB) {
+        throw new Error('Pairing claimer commitment changed unexpectedly — aborting.');
+      }
+      if (
+        active.session.claimerPubSignJwk &&
+        !areSameCanonicalPublicP256Jwks(active.session.claimerPubSignJwk, cleanClaimerPubSign)
+      ) {
+        throw new Error('Pairing claimer identity key changed unexpectedly — aborting.');
+      }
+
       active.session.claimerDeviceId = res.claimerDeviceId;
-      active.session.claimerPubSignJwk = res.pubSignB;
-      active.session.claimerEPubJwk = res.ePubB;
+      active.session.claimerPubSignJwk = cleanClaimerPubSign;
+      active.session.claimerCommitB = res.commitB;
+
+      // Step 3: Now that commitB is locked, reveal (ePubA, idEcdhPubA, nonceA, sigA).
+      if (!active.session.revealASent) {
+        const revealAMsg = canonicalizePairingRevealAMessage({
+          pairingId: active.session.pairingId,
+          groupId: active.groupId,
+          initiatorDeviceId: state.deviceId,
+          claimerDeviceId: res.claimerDeviceId,
+          pubSignA: state.identitySignPublicJwk,
+          pubSignB: cleanClaimerPubSign,
+          idEcdhPubA: state.identityEcdhPublicJwk!,
+          commitA: active.session.commitA,
+          commitB: res.commitB,
+          ePubA: active.ephemeralPublicJwk,
+          nonceA: active.nonceA,
+        });
+        const sigA = await signCanonicalMessage({
+          privateKey: state.identitySignPrivateKey,
+          message: revealAMsg,
+        });
+        await transport.pairReveal(auth, active.session.pairingId, {
+          v: PAIRING_PROTOCOL_VERSION,
+          role: 'initiator',
+          ePubA: active.ephemeralPublicJwk,
+          idEcdhPubA: state.identityEcdhPublicJwk!,
+          nonceA: active.nonceA,
+          sigA,
+        });
+        active.session.revealASent = true;
+      }
+
+      // Step 5: Once claimer reveals (ePubB, idEcdhPubB, nonceB, sigB), verify commitB + sigB and derive SAS.
+      if (res.revealB && !active.session.sasCode) {
+        if (res.revealB.v !== PAIRING_PROTOCOL_VERSION) {
+          throw new Error('Incompatible claimer reveal version.');
+        }
+        const cleanClaimerIdEcdh = sanitizePublicP256Jwk(res.revealB.idEcdhPubB);
+        if (!cleanClaimerIdEcdh) {
+          throw new Error('Claimer long-term ECDH public key is invalid.');
+        }
+        if (areSameCanonicalPublicP256Jwks(cleanClaimerIdEcdh, res.revealB.ePubB)) {
+          throw new Error('Claimer permanent ECDH key must be distinct from the ephemeral pairing key.');
+        }
+        const expectedCommitB = await computePairingCommitB({
+          claimerDeviceId: active.session.claimerDeviceId,
+          pubSignB: active.session.claimerPubSignJwk,
+          idEcdhPubB: cleanClaimerIdEcdh,
+          ePubB: res.revealB.ePubB,
+          nonceB: res.revealB.nonceB,
+        });
+        if (expectedCommitB !== active.session.claimerCommitB) {
+          throw new Error('Claimer pairing commitment verification failed — possible tampering.');
+        }
+        const transcript: PairingTranscriptFields = {
+          v: PAIRING_PROTOCOL_VERSION,
+          pairingId: active.session.pairingId,
+          groupId: active.groupId,
+          initiatorDeviceId: state.deviceId,
+          claimerDeviceId: active.session.claimerDeviceId,
+          pubSignA: state.identitySignPublicJwk,
+          pubSignB: active.session.claimerPubSignJwk,
+          idEcdhPubA: state.identityEcdhPublicJwk!,
+          idEcdhPubB: cleanClaimerIdEcdh,
+          commitA: active.session.commitA,
+          commitB: active.session.claimerCommitB,
+          ePubA: active.ephemeralPublicJwk,
+          ePubB: res.revealB.ePubB,
+          nonceA: active.nonceA,
+          nonceB: res.revealB.nonceB,
+        };
+        const sigBOk = await verifyCanonicalSignature({
+          publicJwk: active.session.claimerPubSignJwk,
+          signatureBase64: res.revealB.sigB,
+          message: canonicalizePairingTranscript(transcript),
+        });
+        if (!sigBOk) {
+          throw new Error('Claimer pairing transcript signature verification failed.');
+        }
+        active.transcriptHash = await computePairingTranscriptHash(transcript);
+        active.session.sasCode = await derivePairingSasCode({
+          ephemeralPrivateKey: active.ephemeralPrivateKey,
+          peerEphemeralPubJwk: res.revealB.ePubB,
+          transcript,
+        });
+        active.session.claimerEPubJwk = res.revealB.ePubB;
+        active.session.claimerIdEcdhPubJwk = cleanClaimerIdEcdh;
+      }
     }
 
     if (res.status === 'expired') {
@@ -905,7 +1134,10 @@ export class SyncEngine {
       active.session.status !== 'claimed' ||
       !active.session.claimerDeviceId ||
       !active.session.claimerPubSignJwk ||
-      !active.session.claimerEPubJwk
+      !active.session.claimerIdEcdhPubJwk ||
+      !active.session.claimerEPubJwk ||
+      !active.session.sasCode ||
+      !active.transcriptHash
     ) {
       throw new Error('Pairing session is not ready to approve.');
     }
@@ -920,6 +1152,7 @@ export class SyncEngine {
       peerEphemeralPubJwk: active.session.claimerEPubJwk,
       rawCode: active.session.code,
       lookupId: active.session.lookupId,
+      transcriptHash: active.transcriptHash,
     });
 
     const wrappedBundle = await wrapSyncKeyWithKey({
@@ -930,24 +1163,50 @@ export class SyncEngine {
       fromDeviceId: state.deviceId,
       toDeviceId: active.session.claimerDeviceId,
       keyEpoch: active.keyEpoch,
+      version: PAIRING_PROTOCOL_VERSION,
+      transcriptHash: active.transcriptHash,
     });
 
     const existingDevices = await this.#store.getAllDevices();
-    const roster = existingDevices
-      .filter((d) => !d.revokedAt)
-      .map((d) => ({
+    const cleanClaimerSign = sanitizePublicP256Jwk(active.session.claimerPubSignJwk);
+    const cleanClaimerIdEcdh = sanitizePublicP256Jwk(active.session.claimerIdEcdhPubJwk);
+    if (!cleanClaimerSign || !cleanClaimerIdEcdh) {
+      throw new Error('Claimer long-term public keys are invalid.');
+    }
+    const rosterById = new Map<string, DeviceRosterEntry>();
+    for (const d of existingDevices) {
+      if (d.revokedAt) continue;
+      const s = sanitizePublicP256Jwk(d.identitySignPubJwk);
+      const e = sanitizePublicP256Jwk(d.identityEcdhPubJwk);
+      if (!s || !e) continue;
+      rosterById.set(d.deviceId, {
         deviceId: d.deviceId,
         name: d.name,
-        identitySignPubJwk: d.identitySignPubJwk,
-        identityEcdhPubJwk: d.identityEcdhPubJwk,
-      }));
-    const rosterSig = await signSyncRequest({
+        identitySignPubJwk: s,
+        identityEcdhPubJwk: e,
+      });
+    }
+    // Include newly approved claimer so existing peers learn about it via A's signed roster.
+    rosterById.set(active.session.claimerDeviceId, {
+      deviceId: active.session.claimerDeviceId,
+      name: 'Paired Device',
+      identitySignPubJwk: cleanClaimerSign,
+      identityEcdhPubJwk: cleanClaimerIdEcdh,
+    });
+    const roster = Array.from(rosterById.values()).sort((a, b) =>
+      a.deviceId.localeCompare(b.deviceId)
+    );
+    const rosterTimestampMs = this.#now();
+    const rosterNonce = `roster-${crypto.randomUUID()}`;
+    const rosterSig = await signDeviceRosterPayload({
       privateKey: state.identitySignPrivateKey,
-      method: 'POST',
-      path: `/roster/${active.groupId}`,
-      bodyText: JSON.stringify(roster),
-      timestampMs: this.#now(),
-      nonce: `roster-${crypto.randomUUID()}`,
+      fields: {
+        groupId: active.groupId,
+        issuerDeviceId: state.deviceId,
+        roster,
+        rosterTimestampMs,
+        rosterNonce,
+      },
     });
 
     const transport = this.#createTransport(active.session.serverUrl);
@@ -955,28 +1214,36 @@ export class SyncEngine {
       { deviceId: state.deviceId, signPrivateKey: state.identitySignPrivateKey },
       active.session.pairingId,
       {
+        v: PAIRING_PROTOCOL_VERSION,
         claimerDeviceId: active.session.claimerDeviceId,
-        claimerPubSignJwk: active.session.claimerPubSignJwk,
+        claimerPubSignJwk: cleanClaimerSign,
         wrappedBundle,
         rosterSig,
       }
     );
 
-    // Register peer locally (its name and long-term ECDH key arrive via encrypted device_meta)
+    // Pin peer immediately with its pairing-authenticated long-term signing + ECDH public keys.
     await this.#store.putDevice({
       deviceId: active.session.claimerDeviceId,
       name: 'Paired Device',
-      identitySignPubJwk: active.session.claimerPubSignJwk,
-      identityEcdhPubJwk: active.session.claimerEPubJwk, // replaced with long-term key on device_meta receipt
+      identitySignPubJwk: cleanClaimerSign,
+      identityEcdhPubJwk: cleanClaimerIdEcdh,
+      identityEcdhVerified: true,
+      identityEcdhSource: 'pairing_v2',
       pairedAt: this.#now(),
       isCurrentDevice: false,
     });
 
-    // Clear ephemeral pairing keys & code from memory immediately
+    // Clear ephemeral pairing keys, nonces & code from memory immediately
     this.#pendingInitSession = null;
 
-    // Push own device_meta + full initial metadata snapshot to new peer
-    await this.enqueueDeviceMeta(state, { rosterSig, roster });
+    // Push own signed device_meta (+ signed roster incl. new claimer) and initial metadata snapshot
+    await this.enqueueDeviceMeta(state, {
+      roster,
+      rosterSig,
+      rosterTimestampMs,
+      rosterNonce,
+    });
     await this.enqueueFullLibrarySnapshot();
     await this.#emitStatus(state);
     await this.syncNow();
@@ -1009,6 +1276,11 @@ export class SyncEngine {
   }): Promise<PendingJoinerPairing> {
     const cleanUrl = normalizeRelayBaseUrl(params.serverUrl);
     let state = await this.ensureInitialized();
+    if (state.groupId && state.syncKey) {
+      throw new Error(
+        'This device is already paired to a sync group. Unlink this device first before joining another group.'
+      );
+    }
     if (params.deviceName?.trim()) {
       state = { ...state, deviceName: params.deviceName.trim().slice(0, 64) };
       await this.#store.saveState(state);
@@ -1016,64 +1288,212 @@ export class SyncEngine {
 
     const lookupId = await computePairingLookupId(params.code);
     const eph = await generateEphemeralEcdhKeyPair();
+    const nonceB = generatePairingNonce();
+    const commitB = await computePairingCommitB({
+      claimerDeviceId: state.deviceId,
+      pubSignB: state.identitySignPublicJwk!,
+      idEcdhPubB: state.identityEcdhPublicJwk!,
+      ePubB: eph.publicJwk,
+      nonceB,
+    });
     const transport = this.#createTransport(cleanUrl);
 
-    // Zero plaintext device name leaves device during unencrypted claim step.
+    // Zero plaintext device name and zero ephemeral public key leave device during claim step.
     const claimRes = await transport.pairClaim(
       { deviceId: state.deviceId, signPrivateKey: state.identitySignPrivateKey! },
       {
+        v: PAIRING_PROTOCOL_VERSION,
         lookupId,
-        ePubB: eph.publicJwk,
+        commitB,
         pubSignB: state.identitySignPublicJwk!,
       }
     );
 
-    const sasCode = await derivePairingSasCode({
-      ephemeralPrivateKey: eph.privateKey,
-      peerEphemeralPubJwk: claimRes.ePubA,
-      initiatorPubJwk: claimRes.ePubA,
-      claimerPubJwk: eph.publicJwk,
-    });
+    if (claimRes.v !== PAIRING_PROTOCOL_VERSION || !claimRes.commitA || !claimRes.groupId) {
+      throw new Error('Relay returned an incompatible or incomplete pairing claim response.');
+    }
 
     const session: PendingJoinerPairing = {
       pairingId: claimRes.pairingId,
       serverUrl: cleanUrl,
       code: params.code,
       lookupId,
+      groupId: claimRes.groupId,
+      initiatorDeviceId: claimRes.initiatorDeviceId,
       expiresAt: claimRes.expiresAt,
-      sasCode,
-      initiatorEPubJwk: claimRes.ePubA,
+      commitA: claimRes.commitA,
+      commitB,
       initiatorPubSignJwk: claimRes.pubSignA,
+      revealBSent: false,
     };
 
     this.#pendingJoinSession = {
       session,
       ephemeralPrivateKey: eph.privateKey,
       ephemeralPublicJwk: eph.publicJwk,
+      nonceB,
     };
     this.#status = 'waiting_for_device';
     await this.#emitStatus(state);
     return { ...session };
   }
 
-  async pollJoinerPairingResult(): Promise<'pending' | 'approved'> {
+  async pollJoinerPairingResult(params?: {
+    sasConfirmed?: boolean;
+  }): Promise<'pending' | 'sas_ready' | 'approved'> {
     const active = this.#pendingJoinSession;
     if (!active) {
       throw new Error('No pending pairing claim on this device.');
     }
     const state = await this.#store.getState();
-    if (!state?.identitySignPrivateKey) {
+    if (!state?.identitySignPrivateKey || !state.identitySignPublicJwk) {
       throw new Error('Sync identity keys are unavailable.');
     }
 
+    // Refuse to consume a single-use approval result if SAS is already displayed
+    // and the local user has not explicitly confirmed it.
+    if (active.session.sasCode && !params?.sasConfirmed) {
+      return 'sas_ready';
+    }
+
     const transport = this.#createTransport(active.session.serverUrl);
-    const res = await transport.pairResult(
-      { deviceId: state.deviceId, signPrivateKey: state.identitySignPrivateKey },
-      active.session.pairingId
-    );
+    const auth = {
+      deviceId: state.deviceId,
+      signPrivateKey: state.identitySignPrivateKey,
+    };
+    const res = await transport.pairResult(auth, active.session.pairingId);
+    if (res.v !== PAIRING_PROTOCOL_VERSION) {
+      throw new Error('Relay returned an incompatible pairing protocol version.');
+    }
+
+    const verifyAndRevealFromInitiator = async (revealA: PairingRevealA): Promise<string> => {
+      if (revealA.v !== PAIRING_PROTOCOL_VERSION) {
+        throw new Error('Incompatible initiator reveal version.');
+      }
+      const cleanInitiatorIdEcdh = sanitizePublicP256Jwk(revealA.idEcdhPubA);
+      if (!cleanInitiatorIdEcdh) {
+        throw new Error('Initiator long-term ECDH public key is invalid.');
+      }
+      if (areSameCanonicalPublicP256Jwks(cleanInitiatorIdEcdh, revealA.ePubA)) {
+        throw new Error('Initiator permanent ECDH key must be distinct from the ephemeral pairing key.');
+      }
+      const computedCommitA = await computePairingCommitA({
+        groupId: active.session.groupId,
+        initiatorDeviceId: active.session.initiatorDeviceId,
+        pubSignA: active.session.initiatorPubSignJwk,
+        idEcdhPubA: cleanInitiatorIdEcdh,
+        ePubA: revealA.ePubA,
+        nonceA: revealA.nonceA,
+      });
+      if (computedCommitA !== active.session.commitA) {
+        throw new Error('Initiator pairing commitment verification failed — possible tampering.');
+      }
+      const revealAMsg = canonicalizePairingRevealAMessage({
+        pairingId: active.session.pairingId,
+        groupId: active.session.groupId,
+        initiatorDeviceId: active.session.initiatorDeviceId,
+        claimerDeviceId: state.deviceId,
+        pubSignA: active.session.initiatorPubSignJwk,
+        pubSignB: state.identitySignPublicJwk!,
+        idEcdhPubA: cleanInitiatorIdEcdh,
+        commitA: active.session.commitA,
+        commitB: active.session.commitB,
+        ePubA: revealA.ePubA,
+        nonceA: revealA.nonceA,
+      });
+      const sigAOk = await verifyCanonicalSignature({
+        publicJwk: active.session.initiatorPubSignJwk,
+        signatureBase64: revealA.sigA,
+        message: revealAMsg,
+      });
+      if (!sigAOk) {
+        throw new Error('Initiator pairing reveal signature verification failed.');
+      }
+
+      const transcript: PairingTranscriptFields = {
+        v: PAIRING_PROTOCOL_VERSION,
+        pairingId: active.session.pairingId,
+        groupId: active.session.groupId,
+        initiatorDeviceId: active.session.initiatorDeviceId,
+        claimerDeviceId: state.deviceId,
+        pubSignA: active.session.initiatorPubSignJwk,
+        pubSignB: state.identitySignPublicJwk!,
+        idEcdhPubA: cleanInitiatorIdEcdh,
+        idEcdhPubB: state.identityEcdhPublicJwk!,
+        commitA: active.session.commitA,
+        commitB: active.session.commitB,
+        ePubA: revealA.ePubA,
+        ePubB: active.ephemeralPublicJwk,
+        nonceA: revealA.nonceA,
+        nonceB: active.nonceB,
+      };
+      const sigB = await signCanonicalMessage({
+        privateKey: state.identitySignPrivateKey!,
+        message: canonicalizePairingTranscript(transcript),
+      });
+      await transport.pairReveal(auth, active.session.pairingId, {
+        v: PAIRING_PROTOCOL_VERSION,
+        role: 'claimer',
+        ePubB: active.ephemeralPublicJwk,
+        idEcdhPubB: state.identityEcdhPublicJwk!,
+        nonceB: active.nonceB,
+        sigB,
+      });
+      active.transcriptHash = await computePairingTranscriptHash(transcript);
+      active.verifiedRevealA = {
+        ...revealA,
+        idEcdhPubA: cleanInitiatorIdEcdh,
+      };
+      active.session.initiatorEPubJwk = revealA.ePubA;
+      active.session.initiatorIdEcdhPubJwk = cleanInitiatorIdEcdh;
+      active.session.sasCode = await derivePairingSasCode({
+        ephemeralPrivateKey: active.ephemeralPrivateKey,
+        peerEphemeralPubJwk: revealA.ePubA,
+        transcript,
+      });
+      active.session.revealBSent = true;
+      return active.session.sasCode;
+    };
 
     if (res.status === 'pending') {
-      return 'pending';
+      if (res.revealA && !active.session.revealBSent) {
+        await verifyAndRevealFromInitiator(res.revealA);
+        return 'sas_ready';
+      }
+      return active.session.sasCode ? 'sas_ready' : 'pending';
+    }
+
+    // res.status === 'approved'
+    if (state.groupId && state.syncKey) {
+      this.#pendingJoinSession = null;
+      throw new Error(
+        'This device is already paired to a sync group. Unlink this device first before joining another group.'
+      );
+    }
+    if (!params?.sasConfirmed) {
+      throw new Error(
+        'Please confirm that the 6-digit verification code matches on both devices before joining.'
+      );
+    }
+    if (
+      res.groupId !== active.session.groupId ||
+      res.initiatorDeviceId !== active.session.initiatorDeviceId ||
+      !areSameCanonicalPublicP256Jwks(active.session.initiatorPubSignJwk, res.initiatorPubSignJwk)
+    ) {
+      throw new Error('Pairing approval identity mismatch — refusing to join group.');
+    }
+    if (
+      res.revealA.v !== PAIRING_PROTOCOL_VERSION ||
+      !active.transcriptHash ||
+      !active.session.initiatorEPubJwk ||
+      !active.session.initiatorIdEcdhPubJwk ||
+      !active.verifiedRevealA ||
+      active.verifiedRevealA.nonceA !== res.revealA.nonceA ||
+      active.verifiedRevealA.sigA !== res.revealA.sigA ||
+      !areSameCanonicalPublicP256Jwks(active.verifiedRevealA.ePubA, res.revealA.ePubA) ||
+      !areSameCanonicalPublicP256Jwks(active.verifiedRevealA.idEcdhPubA, res.revealA.idEcdhPubA)
+    ) {
+      throw new Error('Pairing transcript mismatch on approval — refusing to join group.');
     }
 
     const wrapKey = await derivePairingWrapKey({
@@ -1081,6 +1501,7 @@ export class SyncEngine {
       peerEphemeralPubJwk: active.session.initiatorEPubJwk,
       rawCode: active.session.code,
       lookupId: active.session.lookupId,
+      transcriptHash: active.transcriptHash,
     });
 
     const syncKey = await unwrapSyncKeyWithKey({
@@ -1091,6 +1512,8 @@ export class SyncEngine {
       expectedFromDeviceId: res.initiatorDeviceId,
       expectedToDeviceId: state.deviceId,
       expectedKeyEpoch: res.keyEpoch,
+      expectedVersion: PAIRING_PROTOCOL_VERSION,
+      expectedTranscriptHash: active.transcriptHash,
     });
 
     const nextState: SyncStateRecord = {
@@ -1108,32 +1531,289 @@ export class SyncEngine {
       name: nextState.deviceName,
       identitySignPubJwk: nextState.identitySignPublicJwk!,
       identityEcdhPubJwk: nextState.identityEcdhPublicJwk!,
+      identityEcdhVerified: true,
+      identityEcdhSource: 'self',
       pairedAt: this.#now(),
       isCurrentDevice: true,
     });
+    const cleanInitiatorSign = sanitizePublicP256Jwk(active.session.initiatorPubSignJwk);
+    const cleanInitiatorIdEcdh = sanitizePublicP256Jwk(active.session.initiatorIdEcdhPubJwk);
+    if (!cleanInitiatorSign || !cleanInitiatorIdEcdh) {
+      throw new Error('Initiator long-term public keys are invalid.');
+    }
     await this.#store.putDevice({
       deviceId: res.initiatorDeviceId,
       name: 'Paired Device',
-      identitySignPubJwk: res.initiatorPubSignJwk,
-      identityEcdhPubJwk: active.session.initiatorEPubJwk, // updated when encrypted device_meta arrives
+      identitySignPubJwk: cleanInitiatorSign,
+      identityEcdhPubJwk: cleanInitiatorIdEcdh,
+      identityEcdhVerified: true,
+      identityEcdhSource: 'pairing_v2',
       pairedAt: this.#now(),
       isCurrentDevice: false,
     });
 
-    // Clear ephemeral pairing keys & code from memory immediately
+    // Clear ephemeral pairing keys, nonces & code from memory immediately
     this.#pendingJoinSession = null;
 
-    // Announce own encrypted device_meta (name + long-term ECDH key) and pull initial sync
+    // Announce own signed device_meta (friendly name + pinned public key match) and pull initial sync
     await this.enqueueDeviceMeta(nextState);
     await this.#emitStatus(nextState);
     await this.syncNow();
     return 'approved';
   }
 
-  // --- Device Revocation & Epoch Rotation ---
+  getPendingJoinerPairing(): PendingJoinerPairing | null {
+    return this.#pendingJoinSession ? { ...this.#pendingJoinSession.session } : null;
+  }
 
-  async revokeDevice(targetDeviceId: string): Promise<{ newKeyEpoch: number }> {
-    const state = await this.#store.getState();
+  // --- Device Revocation & Epoch Rotation (with F8 partial-failure recovery & G-1 dual-revoke safety) ---
+
+  async #recoverFromSupersededRotation(serverEpoch: number): Promise<number> {
+    const dummySummary: SyncResultSummary = {
+      pushed: 0,
+      pulled: 0,
+      acked: 0,
+      applied: 0,
+      skippedDuplicates: 0,
+      conflictsCreated: 0,
+      retentionGapTriggered: false,
+    };
+    const pullMeta = await this.#pullLoop(dummySummary);
+    const afterPull = await this.#store.getState();
+    if (!afterPull) return 1;
+
+    const effectiveServerEpoch = Math.max(
+      afterPull.lastKnownServerEpoch ?? 0,
+      serverEpoch,
+      pullMeta.maxServerKeyEpoch
+    );
+    if (effectiveServerEpoch > afterPull.keyEpoch) {
+      const msg = 'Re-pair required to resume sync';
+      const repairState: SyncStateRecord = {
+        ...afterPull,
+        repairRequired: true,
+        repairReason: msg,
+        repairDetectedAt: afterPull.repairDetectedAt ?? this.#now(),
+        lastKnownServerEpoch: effectiveServerEpoch,
+        lastError: msg,
+      };
+      await this.#store.saveState(repairState);
+      this.#status = 're_pair_required';
+      await this.#emitStatus(repairState);
+      return afterPull.keyEpoch;
+    }
+
+    const syncedState: SyncStateRecord = {
+      ...afterPull,
+      ...(pullMeta.sawRetentionGap
+        ? {}
+        : {
+            repairRequired: false,
+            repairReason: undefined,
+            repairDetectedAt: undefined,
+            lastError: undefined,
+          }),
+      lastKnownServerEpoch: Math.max(effectiveServerEpoch, afterPull.keyEpoch),
+    };
+    await this.#store.saveState(syncedState);
+    await this.#emitStatus(syncedState);
+    return syncedState.keyEpoch;
+  }
+
+  async #completePendingRotation(
+    initialState: SyncStateRecord
+  ): Promise<
+    | {
+        status: 'committed';
+        newKeyEpoch: number;
+        deferredKeyPeerIds: string[];
+      }
+    | {
+        status: 'superseded';
+        serverEpoch: number;
+        deferredKeyPeerIds: string[];
+      }
+  > {
+    const pending = initialState.pendingRotation;
+    if (
+      !pending ||
+      !initialState.serverUrl ||
+      !initialState.identitySignPrivateKey
+    ) {
+      throw new Error('No pending key rotation to complete.');
+    }
+
+    const transport = this.#createTransport(initialState.serverUrl);
+    const auth = {
+      deviceId: initialState.deviceId,
+      signPrivateKey: initialState.identitySignPrivateKey,
+    };
+
+    let currentPending: PendingEpochRotationRecord = { ...pending };
+
+    const discardSupersededRotation = async (serverEpoch: number): Promise<{
+      status: 'superseded';
+      serverEpoch: number;
+      deferredKeyPeerIds: string[];
+    }> => {
+      const cur = (await this.#store.getState()) ?? initialState;
+      const supersededState: SyncStateRecord = {
+        ...cur,
+        pendingRotation: undefined,
+        lastKnownServerEpoch: Math.max(cur.lastKnownServerEpoch ?? 0, serverEpoch),
+      };
+      await this.#store.saveState(supersededState);
+      await this.#emitStatus(supersededState);
+      return {
+        status: 'superseded',
+        serverEpoch,
+        deferredKeyPeerIds: currentPending.deferredKeyPeerIds,
+      };
+    };
+
+    if (!currentPending.pushed && currentPending.rotPacket) {
+      try {
+        const pushRes = await transport.pushPackets(auth, [currentPending.rotPacket]);
+        const accepted =
+          currentPending.opId !== undefined &&
+          pushRes.acceptedOpIds.includes(currentPending.opId);
+        if (!accepted) {
+          // G-1: Never treat server epoch >= target epoch as acceptance of THIS packet.
+          // If the relay already moved past oldEpoch without accepting our packet, discard
+          // this losing pending rotation (keeping revokedAt & never installing newSyncKey)
+          // so the caller pulls and authenticates the winning peer's rotation.
+          if (pushRes.currentKeyEpoch >= currentPending.newEpoch) {
+            return discardSupersededRotation(pushRes.currentKeyEpoch);
+          }
+          const reason =
+            pushRes.rejectedOpIds.find((r) => r.opId === currentPending.opId)?.reason ??
+            'unaccepted';
+          throw new Error(`Key rotation packet was not accepted by relay (${reason}).`);
+        }
+        currentPending = { ...currentPending, pushed: true, lastError: undefined };
+        const cur = (await this.#store.getState()) ?? initialState;
+        await this.#store.saveState({
+          ...cur,
+          pendingRotation: currentPending,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Failed to publish key rotation packet.';
+        const cur = (await this.#store.getState()) ?? initialState;
+        const failedState: SyncStateRecord = {
+          ...cur,
+          pendingRotation: { ...currentPending, lastError: msg },
+          lastError: `Device revoked, pending key rotation to epoch ${currentPending.newEpoch}: ${msg}`,
+        };
+        await this.#store.saveState(failedState);
+        await this.#emitStatus(failedState);
+        throw err;
+      }
+    }
+
+    try {
+      // L-new: Ensure a stable, zero-key SHA-256 rotationToken is persisted before
+      // calling POST /v1/sync/epoch so lost-response retries verify exact ownership
+      // atomically without ever trusting server epoch numbers alone.
+      if (!currentPending.rotationToken && initialState.groupId) {
+        const tokenInput =
+          currentPending.rotPacket && currentPending.opId
+            ? `imthereader-epoch-rotation-v1|${initialState.groupId}|${initialState.deviceId}|${currentPending.newEpoch}|${currentPending.opId}|${currentPending.rotPacket.iv}|${currentPending.rotPacket.ciphertext}`
+            : `imthereader-epoch-rotation-v1|${initialState.groupId}|${initialState.deviceId}|${currentPending.newEpoch}|packetless|${crypto.randomUUID()}`;
+        const rotationToken = await sha256Hex(tokenInput);
+        currentPending = { ...currentPending, rotationToken };
+        const cur = (await this.#store.getState()) ?? initialState;
+        await this.#store.saveState({
+          ...cur,
+          pendingRotation: currentPending,
+        });
+      }
+
+      const advRes = await transport.advanceEpoch(
+        auth,
+        currentPending.newEpoch,
+        currentPending.rotationToken
+      );
+      if (
+        (initialState.groupId && advRes.groupId !== initialState.groupId) ||
+        advRes.currentKeyEpoch !== currentPending.newEpoch ||
+        (advRes.idempotentReplay === true &&
+          (!currentPending.rotationToken ||
+            advRes.rotationToken !== currentPending.rotationToken)) ||
+        (advRes.rotationToken !== undefined &&
+          advRes.rotationToken !== currentPending.rotationToken)
+      ) {
+        throw new Error('Relay returned mismatched epoch advancement confirmation.');
+      }
+    } catch (err) {
+      if (err instanceof RelayHttpError && err.status === 409 && err.code === 'invalid_key_epoch') {
+        const devList = await transport.listDevices(auth).catch(() => null);
+        if (devList && devList.currentKeyEpoch >= currentPending.newEpoch) {
+          // G-1: Do NOT commit currentPending.newSyncKey based solely on server epoch >= newEpoch.
+          // Another peer may have won the epoch bump; discard pendingRotation and pull the winner.
+          return discardSupersededRotation(devList.currentKeyEpoch);
+        }
+      }
+      const msg =
+        err instanceof Error ? err.message : 'Failed to advance relay key epoch.';
+      const cur = (await this.#store.getState()) ?? initialState;
+      const failedState: SyncStateRecord = {
+        ...cur,
+        pendingRotation: { ...currentPending, lastError: msg },
+        lastError: `Device revoked, pending key rotation to epoch ${currentPending.newEpoch}: ${msg}`,
+      };
+      await this.#store.saveState(failedState);
+      await this.#emitStatus(failedState);
+      throw err;
+    }
+
+    const latestState = (await this.#store.getState()) ?? initialState;
+    const now = this.#now();
+    const rawPrevKeys: Record<number, CryptoKey> = {
+      ...(latestState.previousSyncKeys ?? {}),
+      ...(latestState.syncKey && latestState.keyEpoch === currentPending.oldEpoch
+        ? { [currentPending.oldEpoch]: latestState.syncKey }
+        : {}),
+    };
+    const rawReplacedAt: Record<number, number> = {
+      ...(latestState.previousSyncKeyReplacedAt ?? {}),
+      [currentPending.oldEpoch]: now,
+    };
+    const pruned = prunePreviousSyncKeys(
+      rawPrevKeys,
+      rawReplacedAt,
+      currentPending.newEpoch,
+      now
+    );
+
+    const rotatedState: SyncStateRecord = {
+      ...latestState,
+      keyEpoch: currentPending.newEpoch,
+      syncKey: currentPending.newSyncKey,
+      previousSyncKeys: pruned.previousSyncKeys,
+      previousSyncKeyReplacedAt: pruned.previousSyncKeyReplacedAt,
+      pendingRotation: undefined,
+      lastKnownServerEpoch: Math.max(
+        latestState.lastKnownServerEpoch ?? 0,
+        currentPending.newEpoch
+      ),
+      lastError: undefined,
+    };
+    await this.#store.saveState(rotatedState);
+    await this.#emitStatus(rotatedState);
+    return {
+      status: 'committed',
+      newKeyEpoch: currentPending.newEpoch,
+      deferredKeyPeerIds: currentPending.deferredKeyPeerIds,
+    };
+  }
+
+  async revokeDevice(
+    targetDeviceId: string
+  ): Promise<{ newKeyEpoch: number; deferredKeyPeerIds: string[] }> {
+    let state = await this.#store.getState();
     if (
       !state?.enabled ||
       !state.serverUrl ||
@@ -1142,6 +1822,40 @@ export class SyncEngine {
       !state.identitySignPrivateKey
     ) {
       throw new Error('Sync must be active and paired to revoke a device.');
+    }
+
+    // F8 + G-1: Complete any interrupted pending rotation before starting a new revocation
+    // (or finish this exact target's retry without minting a duplicate rotation packet).
+    if (state.pendingRotation) {
+      const prevTarget = state.pendingRotation.targetDeviceId;
+      const outcome = await this.#completePendingRotation(state);
+      if (outcome.status === 'superseded') {
+        const currentEpoch = await this.#recoverFromSupersededRotation(outcome.serverEpoch);
+        if (prevTarget === targetDeviceId) {
+          return { newKeyEpoch: currentEpoch, deferredKeyPeerIds: outcome.deferredKeyPeerIds };
+        }
+        state = await this.#store.getState();
+        if (state?.repairRequired) {
+          throw new Error(state.repairReason ?? 'Re-pair required to resume sync');
+        }
+      } else {
+        if (prevTarget === targetDeviceId) {
+          return {
+            newKeyEpoch: outcome.newKeyEpoch,
+            deferredKeyPeerIds: outcome.deferredKeyPeerIds,
+          };
+        }
+        state = await this.#store.getState();
+      }
+      if (
+        !state?.enabled ||
+        !state.serverUrl ||
+        !state.groupId ||
+        !state.syncKey ||
+        !state.identitySignPrivateKey
+      ) {
+        throw new Error('Sync state unavailable after completing pending rotation.');
+      }
     }
 
     const transport = this.#createTransport(state.serverUrl);
@@ -1153,10 +1867,12 @@ export class SyncEngine {
     // 1. Server immediately blocks target device (403) and drops its pending deliveries
     await transport.revokeDevice(auth, targetDeviceId);
 
+    // Never un-revoke locally once server revocation succeeded (even if step 2 or 3 fails).
+    const now = this.#now();
     const devices = await this.#store.getAllDevices();
     const target = devices.find((d) => d.deviceId === targetDeviceId);
     if (target) {
-      await this.#store.putDevice({ ...target, revokedAt: this.#now() });
+      await this.#store.putDevice({ ...target, revokedAt: now });
     }
 
     const remainingPeers = devices.filter(
@@ -1168,29 +1884,68 @@ export class SyncEngine {
     const oldSyncKey = state.syncKey;
     const newSyncKey = await generateSyncGroupKey();
 
-    // 2. Wrap newSyncKey pairwise for every remaining trusted peer using local identityEcdhPubJwk
-    if (remainingPeers.length > 0) {
-      const bundles: Record<string, unknown> = {};
-      for (const peer of remainingPeers) {
-        bundles[peer.deviceId] = await wrapSyncKeyForEpochRotation({
-          newSyncKey,
-          peerIdentityEcdhPubJwk: peer.identityEcdhPubJwk,
-          fromDeviceId: state.deviceId,
-          toDeviceId: peer.deviceId,
-          newKeyEpoch: newEpoch,
+    // 2. Wrap newSyncKey pairwise ONLY for peers whose permanent ECDH identity key
+    //    is explicitly verified. Never wrap to an unconfirmed or ephemeral pairing key.
+    const deferredKeyPeerIds: string[] = [];
+    const bundles: Record<string, WrappedKeyBundle> = {};
+    for (const peer of remainingPeers) {
+      const cleanPeerEcdh = sanitizePublicP256Jwk(peer.identityEcdhPubJwk);
+      const isDistinctFromEphemeral =
+        !peer.ephemeralPairingEcdhJwk ||
+        !areSameCanonicalPublicP256Jwks(cleanPeerEcdh, peer.ephemeralPairingEcdhJwk);
+      if (peer.identityEcdhVerified !== true || !cleanPeerEcdh || !isDistinctFromEphemeral) {
+        deferredKeyPeerIds.push(peer.deviceId);
+        await this.#store.putDevice({
+          ...peer,
+          rotationDeferredAtEpoch: newEpoch,
         });
+        continue;
       }
+      bundles[peer.deviceId] = await wrapSyncKeyForEpochRotation({
+        newSyncKey,
+        peerIdentityEcdhPubJwk: cleanPeerEcdh,
+        fromDeviceId: state.deviceId,
+        toDeviceId: peer.deviceId,
+        newKeyEpoch: newEpoch,
+      });
+    }
 
-      const hlc = createHlcGenerator(state.deviceId, state.lastHlc).tick(this.#now());
+    let pendingRotation: PendingEpochRotationRecord;
+    let nextSeq = state.nextSeq;
+    let lastHlc = state.lastHlc;
+
+    if (Object.keys(bundles).length > 0) {
+      const opId = `op-rot-${crypto.randomUUID()}`;
+      const deviceSeq = state.nextSeq;
+      const hlc = createHlcGenerator(state.deviceId, state.lastHlc).tick(now);
+      const signature = await signKeyRotationPayload({
+        privateKey: state.identitySignPrivateKey,
+        fields: {
+          groupId: state.groupId,
+          senderDeviceId: state.deviceId,
+          opId,
+          deviceSeq,
+          hlc,
+          oldKeyEpoch: oldEpoch,
+          newKeyEpoch: newEpoch,
+          bundles,
+        },
+      });
       const rotPayload: SyncOperationPayload = {
-        opId: `op-rot-${crypto.randomUUID()}`,
+        opId,
         senderDeviceId: state.deviceId,
-        deviceSeq: state.nextSeq,
+        deviceSeq,
         hlc,
         entityType: 'key_rotation',
         entityId: `epoch-${newEpoch}`,
         action: 'upsert',
-        data: { newKeyEpoch: newEpoch, bundles },
+        data: {
+          groupId: state.groupId,
+          oldKeyEpoch: oldEpoch,
+          newKeyEpoch: newEpoch,
+          bundles,
+          signature,
+        },
       };
       const rotPacket = await encryptSyncPayload({
         payload: rotPayload,
@@ -1198,34 +1953,63 @@ export class SyncEngine {
         groupId: state.groupId,
         keyEpoch: oldEpoch,
       });
-      await transport.pushPackets(auth, [rotPacket]);
-
-      const nextStateBump: SyncStateRecord = {
-        ...state,
-        nextSeq: state.nextSeq + 1,
-        lastHlc: hlc,
+      const rotationToken = await sha256Hex(
+        `imthereader-epoch-rotation-v1|${state.groupId}|${state.deviceId}|${newEpoch}|${opId}|${rotPacket.iv}|${rotPacket.ciphertext}`
+      );
+      nextSeq = state.nextSeq + 1;
+      lastHlc = hlc;
+      pendingRotation = {
+        targetDeviceId,
+        oldEpoch,
+        newEpoch,
+        opId,
+        deviceSeq,
+        hlc,
+        rotationToken,
+        pushed: false,
+        rotPacket,
+        newSyncKey,
+        deferredKeyPeerIds,
+        createdAt: now,
       };
-      await this.#store.saveState(nextStateBump);
+    } else {
+      const rotationToken = await sha256Hex(
+        `imthereader-epoch-rotation-v1|${state.groupId}|${state.deviceId}|${newEpoch}|packetless|${crypto.randomUUID()}`
+      );
+      pendingRotation = {
+        targetDeviceId,
+        oldEpoch,
+        newEpoch,
+        rotationToken,
+        pushed: true,
+        newSyncKey,
+        deferredKeyPeerIds,
+        createdAt: now,
+      };
     }
 
-    // 3. Coordinate strictly monotonic epoch advance on relay
-    await transport.advanceEpoch(auth, newEpoch);
-
-    const latestState = (await this.#store.getState()) ?? state;
-    const prevKeys: Record<number, CryptoKey> = {
-      ...(latestState.previousSyncKeys ?? {}),
-      [oldEpoch]: oldSyncKey,
+    // Persist pendingRotation BEFORE network push/advanceEpoch so partial failures
+    // retry the exact same rotation packet & epoch without duplicates or lost state.
+    const latestBeforePush = (await this.#store.getState()) ?? state;
+    const stateWithPending: SyncStateRecord = {
+      ...latestBeforePush,
+      nextSeq: Math.max(latestBeforePush.nextSeq, nextSeq),
+      lastHlc,
+      pendingRotation,
     };
-    const rotatedState: SyncStateRecord = {
-      ...latestState,
-      keyEpoch: newEpoch,
-      syncKey: newSyncKey,
-      previousSyncKeys: prevKeys,
-      lastError: undefined,
+    await this.#store.saveState(stateWithPending);
+    const outcome = await this.#completePendingRotation(stateWithPending);
+    if (outcome.status === 'superseded') {
+      const currentEpoch = await this.#recoverFromSupersededRotation(outcome.serverEpoch);
+      return {
+        newKeyEpoch: currentEpoch,
+        deferredKeyPeerIds: outcome.deferredKeyPeerIds,
+      };
+    }
+    return {
+      newKeyEpoch: outcome.newKeyEpoch,
+      deferredKeyPeerIds: outcome.deferredKeyPeerIds,
     };
-    await this.#store.saveState(rotatedState);
-    await this.#emitStatus(rotatedState);
-    return { newKeyEpoch: newEpoch };
   }
 
   async unlinkLocalDevice(): Promise<void> {
@@ -1332,23 +2116,181 @@ export class SyncEngine {
         this.#status = 'synchronizing';
         await this.#emitStatus(state0);
 
-        // Pull first so any key_rotation packets advance local epoch before pushing
-        await this.#pullLoop(summary);
+        // F8: Complete any interrupted pending rotation before pulling/pushing ordinary ops.
+        if (state0.pendingRotation) {
+          await this.#completePendingRotation(state0);
+        }
+
+        const enterRepairRequired = async (
+          targetEpoch: number,
+          msg = 'Re-pair required to resume sync'
+        ): Promise<void> => {
+          const cur = await this.#store.getState();
+          if (!cur) return;
+          const repairState: SyncStateRecord = {
+            ...cur,
+            repairRequired: true,
+            repairReason: msg,
+            repairDetectedAt: cur.repairDetectedAt ?? this.#now(),
+            lastKnownServerEpoch: Math.max(cur.lastKnownServerEpoch ?? 0, targetEpoch),
+            lastError: msg,
+          };
+          await this.#store.saveState(repairState);
+          summary.repairRequired = true;
+          this.#status = 're_pair_required';
+          this.#activeSyncPromise = null;
+          await this.#emitStatus(repairState);
+        };
+
+        // Pull first so any available key_rotation packets advance local epoch before pushing.
+        // Never attempt impossible old-epoch pushes or clear retention_gap_at until confirmed.
+        let pullMeta = await this.#pullLoop(summary);
+        let latestAfterPull = await this.#store.getState();
+        if (!latestAfterPull?.identitySignPrivateKey || !latestAfterPull.serverUrl) {
+          this.#activeSyncPromise = null;
+          await this.#emitStatus(latestAfterPull);
+          return summary;
+        }
+
+        const effectiveServerEpoch = Math.max(
+          latestAfterPull.lastKnownServerEpoch ?? 0,
+          pullMeta.maxServerKeyEpoch
+        );
+
+        // If server epoch is strictly ahead of local epoch after exhausting available rotation packets,
+        // enter explicit re-pair-required state without clearing retention_gap_at or retrying old pushes.
+        if (effectiveServerEpoch > latestAfterPull.keyEpoch) {
+          await enterRepairRequired(effectiveServerEpoch);
+          return summary;
+        }
+
+        // Handle confirmed retention gap ONLY once local epoch matches the server epoch.
+        if (pullMeta.sawRetentionGap) {
+          const auth = {
+            deviceId: latestAfterPull.deviceId,
+            signPrivateKey: latestAfterPull.identitySignPrivateKey,
+          };
+          const transport = this.#createTransport(latestAfterPull.serverUrl);
+          const pendingOutbox = await this.#store.getPendingOutbox();
+          let snapshotReqOpId = pendingOutbox.find(
+            (item) => item.entityType === 'snapshot_request'
+          )?.opId;
+          if (!snapshotReqOpId) {
+            await this.#store.enqueueLocalOps(
+              [
+                {
+                  entityType: 'snapshot_request',
+                  entityId: `snap-${this.#now()}-${latestAfterPull.deviceId}`,
+                  action: 'upsert',
+                  data: {
+                    requestedBy: latestAfterPull.deviceId,
+                    requestedAt: this.#now(),
+                  },
+                },
+              ],
+              this.#now()
+            );
+            const afterEnqueue = await this.#store.getPendingOutbox();
+            snapshotReqOpId = afterEnqueue.find(
+              (item) => item.entityType === 'snapshot_request'
+            )?.opId;
+          }
+
+          const gapPushRes = await this.#pushLoop(summary);
+          const stateAfterGapPush = await this.#store.getState();
+          const postGapServerEpoch = Math.max(
+            stateAfterGapPush?.lastKnownServerEpoch ?? 0,
+            gapPushRes.serverKeyEpoch
+          );
+
+          if (
+            stateAfterGapPush &&
+            (gapPushRes.sawStaleEpoch || postGapServerEpoch > stateAfterGapPush.keyEpoch)
+          ) {
+            pullMeta = await this.#pullLoop(summary);
+            const recheck = await this.#store.getState();
+            const recheckServerEpoch = Math.max(postGapServerEpoch, pullMeta.maxServerKeyEpoch);
+            if (recheck && recheckServerEpoch > recheck.keyEpoch) {
+              await enterRepairRequired(recheckServerEpoch);
+              return summary;
+            }
+          }
+
+          const confirmedSnapshotAccepted = Boolean(
+            snapshotReqOpId &&
+              stateAfterGapPush &&
+              gapPushRes.acceptedOpIds.has(snapshotReqOpId) &&
+              gapPushRes.serverKeyEpoch === stateAfterGapPush.keyEpoch
+          );
+
+          if (confirmedSnapshotAccepted) {
+            await transport.ackPackets(auth, [], true);
+          } else {
+            // Do NOT clear retention_gap_at or repairRequired without explicit server acceptance.
+            const cur = await this.#store.getState();
+            if (cur?.repairRequired) {
+              await enterRepairRequired(Math.max(cur.lastKnownServerEpoch ?? 0, postGapServerEpoch));
+              return summary;
+            }
+            if (cur) {
+              const errMsg = 'Retention-gap recovery request was not accepted by the relay.';
+              const errState: SyncStateRecord = { ...cur, lastError: errMsg };
+              await this.#store.saveState(errState);
+              this.#status = 'error';
+              this.#activeSyncPromise = null;
+              await this.#emitStatus(errState);
+            }
+            return summary;
+          }
+        }
+
         const pushRes = await this.#pushLoop(summary);
         if (pushRes.sawStaleEpoch) {
-          // Pull again to pick up key_rotation, then retry push once under new epoch
-          await this.#pullLoop(summary);
+          // Pull again to pick up a newly pushed key_rotation; enter re-pair-required if still behind.
+          const retryPull = await this.#pullLoop(summary);
+          const afterRetryPull = await this.#store.getState();
+          const retryServerEpoch = Math.max(
+            afterRetryPull?.lastKnownServerEpoch ?? 0,
+            pushRes.serverKeyEpoch,
+            retryPull.maxServerKeyEpoch
+          );
+          if (afterRetryPull && retryServerEpoch > afterRetryPull.keyEpoch) {
+            await enterRepairRequired(retryServerEpoch);
+            return summary;
+          }
           await this.#pushLoop(summary);
         }
 
         const latest = await this.#store.getState();
         if (latest) {
+          const now = this.#now();
+          const pruned = prunePreviousSyncKeys(
+            latest.previousSyncKeys,
+            latest.previousSyncKeyReplacedAt,
+            latest.keyEpoch,
+            now
+          );
           const updated: SyncStateRecord = {
             ...latest,
-            lastSyncedAt: this.#now(),
+            previousSyncKeys: pruned.previousSyncKeys,
+            previousSyncKeyReplacedAt: pruned.previousSyncKeyReplacedAt,
+            repairRequired: false,
+            repairReason: undefined,
+            repairDetectedAt: undefined,
+            lastKnownServerEpoch: Math.max(
+              latest.lastKnownServerEpoch ?? 0,
+              effectiveServerEpoch,
+              latest.keyEpoch
+            ),
+            lastSyncedAt: now,
             lastError: undefined,
           };
           await this.#store.saveState(updated);
+          if (this.#store.pruneAppliedOpsBefore) {
+            await this.#store
+              .pruneAppliedOpsBefore(now - APPLIED_OPS_PRUNE_AGE_MS, APPLIED_OPS_PRUNE_BATCH)
+              .catch(() => 0);
+          }
           this.#status = 'synced';
           this.#activeSyncPromise = null;
           await this.#emitStatus(updated);
@@ -1398,8 +2340,16 @@ export class SyncEngine {
     }
   }
 
-  async #pushLoop(summary: SyncResultSummary): Promise<{ sawStaleEpoch: boolean }> {
+  async #pushLoop(
+    summary: SyncResultSummary
+  ): Promise<{
+    sawStaleEpoch: boolean;
+    acceptedOpIds: Set<string>;
+    serverKeyEpoch: number;
+  }> {
     let sawStaleEpoch = false;
+    const acceptedOpIds = new Set<string>();
+    let serverKeyEpoch = 0;
     const now = this.#now();
 
     while (true) {
@@ -1427,8 +2377,74 @@ export class SyncEngine {
           if (item.payload.data) {
             assertNoForbiddenSyncData(item.payload.data, item.entityType);
           }
+          let payloadToEncrypt = item.payload;
+          if (
+            item.payload.entityType === 'device_meta' &&
+            item.payload.action === 'upsert' &&
+            item.payload.data &&
+            state.identitySignPublicJwk &&
+            state.identityEcdhPublicJwk
+          ) {
+            const rawData = item.payload.data;
+            const name =
+              typeof rawData.name === 'string' && rawData.name.trim()
+                ? rawData.name.trim().slice(0, 64)
+                : state.deviceName;
+            const cleanSign = sanitizePublicP256Jwk(
+              rawData.identitySignPubJwk ?? state.identitySignPublicJwk
+            );
+            const cleanEcdh = sanitizePublicP256Jwk(
+              rawData.identityEcdhPubJwk ?? state.identityEcdhPublicJwk
+            );
+            if (!cleanSign || !cleanEcdh) {
+              throw new Error('Device identity public keys are invalid.');
+            }
+            let rosterDigest: string | undefined;
+            if (
+              Array.isArray(rawData.roster) &&
+              typeof rawData.rosterSig === 'string' &&
+              typeof rawData.rosterTimestampMs === 'number' &&
+              typeof rawData.rosterNonce === 'string'
+            ) {
+              rosterDigest = await computeDeviceRosterDigest({
+                groupId: state.groupId,
+                issuerDeviceId: state.deviceId,
+                roster: rawData.roster as DeviceRosterEntry[],
+                rosterTimestampMs: rawData.rosterTimestampMs,
+                rosterNonce: rawData.rosterNonce,
+                rosterSig: rawData.rosterSig,
+              });
+            }
+            const metaSig = await signDeviceMetaPayload({
+              privateKey: state.identitySignPrivateKey,
+              fields: {
+                groupId: state.groupId,
+                senderDeviceId: item.payload.senderDeviceId,
+                opId: item.payload.opId,
+                deviceSeq: item.payload.deviceSeq,
+                hlc: item.payload.hlc,
+                name,
+                identitySignPubJwk: cleanSign,
+                identityEcdhPubJwk: cleanEcdh,
+                ...(rosterDigest !== undefined ? { rosterDigest } : {}),
+              },
+            });
+            payloadToEncrypt = {
+              ...item.payload,
+              data: {
+                ...rawData,
+                deviceMetaVersion: PAIRING_PROTOCOL_VERSION,
+                groupId: state.groupId,
+                deviceId: item.payload.senderDeviceId,
+                name,
+                identitySignPubJwk: cleanSign,
+                identityEcdhPubJwk: cleanEcdh,
+                metaSig,
+              },
+            };
+          }
           const pkt = await encryptSyncPayload({
-            payload: item.payload,
+            payload: payloadToEncrypt,
             syncKey: state.syncKey,
             groupId: state.groupId,
             keyEpoch: state.keyEpoch,
@@ -1452,8 +2468,10 @@ export class SyncEngine {
           { deviceId: state.deviceId, signPrivateKey: state.identitySignPrivateKey },
           packets
         );
+        serverKeyEpoch = Math.max(serverKeyEpoch, res.currentKeyEpoch);
 
         for (const opId of res.acceptedOpIds) {
+          acceptedOpIds.add(opId);
           await this.#store.deleteOutboxItem(opId);
           summary.pushed += 1;
         }
@@ -1493,11 +2511,15 @@ export class SyncEngine {
       if (ready.length <= PUSH_BATCH_SIZE) break;
     }
 
-    return { sawStaleEpoch };
+    return { sawStaleEpoch, acceptedOpIds, serverKeyEpoch };
   }
 
-  async #pullLoop(summary: SyncResultSummary): Promise<void> {
+  async #pullLoop(
+    summary: SyncResultSummary
+  ): Promise<{ sawRetentionGap: boolean; maxServerKeyEpoch: number }> {
     let pages = 0;
+    let sawRetentionGap = false;
+    let maxServerKeyEpoch = 0;
 
     while (pages < MAX_PULL_PAGES_PER_CYCLE) {
       pages += 1;
@@ -1518,85 +2540,158 @@ export class SyncEngine {
         signPrivateKey: state.identitySignPrivateKey,
       };
       const pullRes = await transport.pullPackets(auth, 50);
+      maxServerKeyEpoch = Math.max(maxServerKeyEpoch, pullRes.currentKeyEpoch);
 
       if (pullRes.retentionGap) {
+        sawRetentionGap = true;
         summary.retentionGapTriggered = true;
-        await this.#store.enqueueLocalOps(
-          [
-            {
-              entityType: 'snapshot_request',
-              entityId: `snap-${this.#now()}-${state.deviceId}`,
-              action: 'upsert',
-              data: { requestedBy: state.deviceId, requestedAt: this.#now() },
-            },
-          ],
-          this.#now()
-        );
-        // Push snapshot_request immediately before clearing retentionGap flag
-        await this.#pushLoop(summary);
-        await transport.ackPackets(auth, [], true);
       }
 
       if (pullRes.packets.length === 0) break;
       summary.pulled += pullRes.packets.length;
 
       // Sort so `key_rotation` packets are decrypted & applied before newer epoch packets
-      const orderedPackets = [...pullRes.packets].sort((a, b) => a.keyEpoch - b.keyEpoch);
+      const ackableIds: string[] = [];
       const decryptedBatch: Array<{
         packet: EncryptedSyncPacket;
         payload: SyncOperationPayload;
       }> = [];
-      const ackableIds: string[] = [];
       let workingState = state;
       let libraryChanged = false;
       let settingsChanged = false;
       let nextSettings = this.#getSettings();
       let snapshotRequestedByPeer = false;
 
-      // First pass: decrypt key_rotation & ordinary packets (updating epoch in-memory as rotations arrive)
-      const deferredPackets: EncryptedSyncPacket[] = [];
-      for (const pkt of orderedPackets) {
-        const key = getKeyForEpoch(workingState, pkt.keyEpoch);
-        if (!key) {
-          deferredPackets.push(pkt);
-          continue;
-        }
-        try {
-          const payload = await decryptSyncPayload({
-            packet: pkt,
-            syncKey: key,
-            expectedGroupId: workingState.groupId!,
-          });
-          if (payload.entityType === 'key_rotation' && payload.action === 'upsert') {
-            const rotated = await this.#tryApplyKeyRotation(workingState, payload);
-            if (rotated) {
-              workingState = rotated;
-              summary.rotatedToEpoch = rotated.keyEpoch;
-            }
-            ackableIds.push(pkt.packetId);
-            decryptedBatch.push({ packet: pkt, payload });
-          } else {
-            decryptedBatch.push({ packet: pkt, payload });
-          }
-        } catch {
-          // Undecryptable/tampered packets are skipped safely without corrupting local state.
-        }
+      // Decrypt packets in epoch order, retrying deferred packets whenever a valid
+      // signed key_rotation unlocks a newer epoch OR a verified signed roster introduces
+      // a previously unseen peer in the same batch.
+      // Invalid/unverified key_rotation and device_meta packets are NEVER applied,
+      // recorded in appliedOpIds, or ACKed.
+      let pendingPackets = [...pullRes.packets].sort((a, b) => a.keyEpoch - b.keyEpoch);
+      const knownDevicesList = await this.#store.getAllDevices();
+      const workingDevices = new Map<string, PairedDeviceRecord>();
+      for (const d of knownDevicesList) {
+        workingDevices.set(d.deviceId, { ...d });
       }
-
-      // Retry any packets that arrived encrypted under the newly unwrapped epoch in the same batch
-      for (const pkt of deferredPackets) {
-        const key = getKeyForEpoch(workingState, pkt.keyEpoch);
-        if (!key) continue; // Keep un-ACKed on server until key_rotation arrives
-        try {
-          const payload = await decryptSyncPayload({
-            packet: pkt,
-            syncKey: key,
-            expectedGroupId: workingState.groupId!,
-          });
-          decryptedBatch.push({ packet: pkt, payload });
-        } catch {
-          // Leave un-ACKed / ignored on decrypt failure
+      const verifiedDeviceMetaByOpId = new Map<
+        string,
+        {
+          senderUpdate?: { name: string; metaHlc: string };
+          rosterHlc?: string;
+          confirmedPermanentEcdh?: JsonWebKey;
+          newRosterPeers: DeviceRosterEntry[];
         }
+      >();
+
+      while (pendingPackets.length > 0) {
+        const nextDeferred: EncryptedSyncPacket[] = [];
+        let rotatedThisPass = false;
+        let rosterAddedThisPass = false;
+
+        for (const pkt of pendingPackets) {
+          const key = getKeyForEpoch(workingState, pkt.keyEpoch);
+          if (!key) {
+            nextDeferred.push(pkt);
+            continue;
+          }
+          try {
+            const payload = await decryptSyncPayload({
+              packet: pkt,
+              syncKey: key,
+              expectedGroupId: workingState.groupId!,
+            });
+            if (payload.entityType === 'key_rotation') {
+              if (payload.action === 'upsert') {
+                const rotated = await this.#tryApplyKeyRotation(workingState, pkt, payload);
+                if (rotated) {
+                  workingState = rotated;
+                  summary.rotatedToEpoch = rotated.keyEpoch;
+                  rotatedThisPass = true;
+                  ackableIds.push(pkt.packetId);
+                  decryptedBatch.push({ packet: pkt, payload });
+                } else {
+                  // F7: Recover lost ACK for an exact previously-applied, still-trusted rotation
+                  // without rolling back epoch or mutating syncKey.
+                  const canAckDup = await this.#shouldAckDuplicateKeyRotation(
+                    workingState,
+                    workingDevices,
+                    pkt,
+                    payload
+                  );
+                  if (canAckDup && !ackableIds.includes(pkt.packetId)) {
+                    ackableIds.push(pkt.packetId);
+                  }
+                }
+              }
+              // F12: Non-upsert key_rotation (e.g. action: 'delete') and invalid rotations
+              // fail closed — never applied, never recorded in appliedOpIds, never ACKed.
+            } else if (payload.entityType === 'device_meta') {
+              const check = await this.#verifyDeviceMetaPacket(
+                workingState,
+                workingDevices,
+                pkt,
+                payload
+              );
+              if (check.status === 'verified') {
+                if (check.senderUpdate || check.rosterHlc || check.confirmedPermanentEcdh) {
+                  const prev = workingDevices.get(payload.senderDeviceId);
+                  if (prev) {
+                    workingDevices.set(payload.senderDeviceId, {
+                      ...prev,
+                      ...(check.senderUpdate
+                        ? {
+                            name: check.senderUpdate.name,
+                            metaHlc: check.senderUpdate.metaHlc,
+                          }
+                        : {}),
+                      ...(check.rosterHlc ? { rosterHlc: check.rosterHlc } : {}),
+                      ...(check.confirmedPermanentEcdh
+                        ? {
+                            identityEcdhPubJwk: check.confirmedPermanentEcdh,
+                            identityEcdhVerified: true,
+                            identityEcdhSource: 'signed_device_meta',
+                          }
+                        : {}),
+                    });
+                  }
+                }
+                for (const peer of check.newRosterPeers) {
+                  if (!workingDevices.has(peer.deviceId)) {
+                    workingDevices.set(peer.deviceId, {
+                      deviceId: peer.deviceId,
+                      name: peer.name,
+                      identitySignPubJwk: peer.identitySignPubJwk,
+                      identityEcdhPubJwk: peer.identityEcdhPubJwk,
+                      identityEcdhVerified: true,
+                      identityEcdhSource: 'signed_roster',
+                      pairedAt: this.#now(),
+                      isCurrentDevice: false,
+                    });
+                    rosterAddedThisPass = true;
+                  }
+                }
+                verifiedDeviceMetaByOpId.set(payload.opId, {
+                  senderUpdate: check.senderUpdate,
+                  rosterHlc: check.rosterHlc,
+                  confirmedPermanentEcdh: check.confirmedPermanentEcdh,
+                  newRosterPeers: check.newRosterPeers,
+                });
+                decryptedBatch.push({ packet: pkt, payload });
+              } else if (check.status === 'defer_unknown_sender') {
+                // Might be introduced by a verified roster later in this same batch.
+                nextDeferred.push(pkt);
+              }
+              // 'rejected': fail closed — never apply, record in appliedOpIds, or ACK.
+            } else {
+              decryptedBatch.push({ packet: pkt, payload });
+            }
+          } catch {
+            // Undecryptable/tampered packets are skipped safely without corrupting local state.
+          }
+        }
+
+        if ((!rotatedThisPass && !rosterAddedThisPass) || nextDeferred.length === 0) break;
+        pendingPackets = nextDeferred;
       }
 
       if (decryptedBatch.length > 0) {
@@ -1609,6 +2704,7 @@ export class SyncEngine {
               syncKey: workingState.syncKey,
               keyEpoch: workingState.keyEpoch,
               previousSyncKeys: workingState.previousSyncKeys,
+              previousSyncKeyReplacedAt: workingState.previousSyncKeyReplacedAt,
               entityHlcs: normalizeEntityHlcs(snapshot.state.entityHlcs),
             };
             const entityHlcs: SyncEntityHlcIndex = nextState.entityHlcs!;
@@ -1678,66 +2774,55 @@ export class SyncEngine {
                   peerAskedSnapshot = true;
                 }
                 appliedCount += 1;
-              } else if (payload.entityType === 'device_meta' && payload.data) {
-                const applyDeviceEntry = async (
-                  entry: {
-                    deviceId?: unknown;
-                    name?: unknown;
-                    identitySignPubJwk?: unknown;
-                    identityEcdhPubJwk?: unknown;
-                  },
-                  isSelfAnnouncement: boolean
-                ) => {
-                  const devId = String(entry.deviceId ?? '');
-                  if (!devId || devId === nextState.deviceId) return;
-                  const existing = devicesById.get(devId);
-                  // Prevent a peer's roster broadcast from poisoning already-known peer keys.
-                  if (!isSelfAnnouncement && existing) return;
-                  const signJwk =
-                    (entry.identitySignPubJwk as JsonWebKey | undefined) ??
-                    existing?.identitySignPubJwk;
-                  const ecdhJwk =
-                    (entry.identityEcdhPubJwk as JsonWebKey | undefined) ??
-                    existing?.identityEcdhPubJwk;
-                  if (!signJwk || !ecdhJwk || existing?.revokedAt) return;
-                  const updatedDev: PairedDeviceRecord = {
-                    deviceId: devId,
-                    name:
-                      typeof entry.name === 'string' && entry.name.trim()
-                        ? entry.name.trim().slice(0, 64)
-                        : existing?.name ?? 'Paired Device',
-                    identitySignPubJwk: existing?.identitySignPubJwk ?? signJwk,
-                    identityEcdhPubJwk: ecdhJwk,
-                    pairedAt: existing?.pairedAt ?? now,
+              } else if (payload.entityType === 'device_meta') {
+                const verified = verifiedDeviceMetaByOpId.get(payload.opId);
+                if (!verified) {
+                  // Defensive fail-closed guard: unverified device_meta must never mutate syncDevices.
+                  continue;
+                }
+                const existingSender = devicesById.get(payload.senderDeviceId);
+                if (existingSender && !existingSender.revokedAt) {
+                  const canConfirmPermanentEcdh =
+                    Boolean(verified.confirmedPermanentEcdh) &&
+                    existingSender.identityEcdhVerified === false;
+                  const nextSender: PairedDeviceRecord = {
+                    ...existingSender,
+                    ...(verified.senderUpdate
+                      ? {
+                          name: verified.senderUpdate.name,
+                          metaHlc: verified.senderUpdate.metaHlc,
+                        }
+                      : {}),
+                    ...(verified.rosterHlc ? { rosterHlc: verified.rosterHlc } : {}),
+                    ...(canConfirmPermanentEcdh
+                      ? {
+                          identityEcdhPubJwk: verified.confirmedPermanentEcdh!,
+                          identityEcdhVerified: true,
+                          identityEcdhSource: 'signed_device_meta' as const,
+                        }
+                      : {}),
+                    lastSeenAt: now,
+                  };
+                  // Strictly preserve pinned identitySignPubJwk and already-verified identityEcdhPubJwk.
+                  devicesById.set(existingSender.deviceId, nextSender);
+                  await writes.putDevice(nextSender);
+                }
+                for (const peer of verified.newRosterPeers) {
+                  if (peer.deviceId === nextState.deviceId) continue;
+                  if (devicesById.has(peer.deviceId)) continue;
+                  const newPeer: PairedDeviceRecord = {
+                    deviceId: peer.deviceId,
+                    name: peer.name,
+                    identitySignPubJwk: peer.identitySignPubJwk,
+                    identityEcdhPubJwk: peer.identityEcdhPubJwk,
+                    identityEcdhVerified: true,
+                    identityEcdhSource: 'signed_roster',
+                    pairedAt: now,
                     lastSeenAt: now,
                     isCurrentDevice: false,
                   };
-                  devicesById.set(devId, updatedDev);
-                  await writes.putDevice(updatedDev);
-                };
-
-                // Lock self-announcements strictly to authenticated payload.senderDeviceId.
-                await applyDeviceEntry(
-                  {
-                    deviceId: payload.senderDeviceId,
-                    name: payload.data.name,
-                    identitySignPubJwk: payload.data.identitySignPubJwk,
-                    identityEcdhPubJwk: payload.data.identityEcdhPubJwk,
-                  },
-                  true
-                );
-
-                const senderTrusted = devicesById.get(payload.senderDeviceId);
-                if (
-                  senderTrusted &&
-                  !senderTrusted.revokedAt &&
-                  Array.isArray(payload.data.roster)
-                ) {
-                  for (const peer of payload.data.roster) {
-                    if (peer && typeof peer === 'object') {
-                      await applyDeviceEntry(peer as Record<string, unknown>, false);
-                    }
-                  }
+                  devicesById.set(newPeer.deviceId, newPeer);
+                  await writes.putDevice(newPeer);
                 }
                 appliedCount += 1;
               } else if (payload.entityType === 'preference' && payload.data) {
@@ -1993,19 +3078,23 @@ export class SyncEngine {
                     const pb =
                       pendingBySha.get(sha) ??
                       makeEmptyPendingBook(sha, 'epub', payload.hlc, now);
-                    const noteRes = mergeConcurrentText({
-                      entityType: 'book_notes',
-                      entityKey: `book_notes:${sha}`,
-                      bookSha256: sha,
-                      localText: pb.personalNotes ?? '',
-                      localHlc: pb.notesHlc,
-                      remoteText: remoteNotes,
-                      remoteHlc: payload.hlc,
-                      remoteBaseHlc: payload.baseHlc,
-                      remoteDeviceId: payload.senderDeviceId,
-                      remoteDeviceName: senderName,
-                      now,
-                    });
+                    const noteRes =
+                      isResolution &&
+                      (!pb.notesHlc || compareHlc(payload.hlc, pb.notesHlc) > 0)
+                        ? { text: remoteNotes, hlc: payload.hlc, conflict: undefined }
+                        : mergeConcurrentText({
+                            entityType: 'book_notes',
+                            entityKey: `book_notes:${sha}`,
+                            bookSha256: sha,
+                            localText: pb.personalNotes ?? '',
+                            localHlc: pb.notesHlc,
+                            remoteText: remoteNotes,
+                            remoteHlc: payload.hlc,
+                            remoteBaseHlc: payload.baseHlc,
+                            remoteDeviceId: payload.senderDeviceId,
+                            remoteDeviceName: senderName,
+                            now,
+                          });
                     const nextPb: SyncPendingBookRecord = {
                       ...pb,
                       personalNotes: noteRes.text,
@@ -2224,19 +3313,39 @@ export class SyncEngine {
                       const pb =
                         pendingBySha.get(sha) ??
                         makeEmptyPendingBook(sha, 'epub', payload.hlc, now);
-                      const res = mergeHighlight({
-                        existing: pb.highlights,
-                        localBookId: sha,
-                        bookSha256: sha,
-                        incoming: incomingHl,
-                        incomingHlc: payload.hlc,
-                        incomingBaseHlc: payload.baseHlc,
-                        existingHlc: entityHlcs.highlights[incomingHl.id],
-                        remoteDeviceId: payload.senderDeviceId,
-                        remoteDeviceName: senderName,
-                        tombstone: tombstones.get(tbKey),
-                        now,
-                      });
+                      const isHlResolution = payload.data.isConflictResolution === true;
+                      const existingPbHl = pb.highlights.find((h) => h.id === incomingHl.id);
+                      const existingPbHlHlc = entityHlcs.highlights[incomingHl.id];
+                      const res =
+                        isHlResolution &&
+                        existingPbHl &&
+                        (!existingPbHlHlc || compareHlc(payload.hlc, existingPbHlHlc) > 0)
+                          ? {
+                              action: 'update' as const,
+                              highlight: {
+                                ...existingPbHl,
+                                note: incomingHl.note,
+                                updatedAt: Math.max(
+                                  existingPbHl.updatedAt,
+                                  incomingHl.updatedAt
+                                ),
+                              },
+                              conflict: undefined,
+                              hlc: payload.hlc,
+                            }
+                          : mergeHighlight({
+                              existing: pb.highlights,
+                              localBookId: sha,
+                              bookSha256: sha,
+                              incoming: incomingHl,
+                              incomingHlc: payload.hlc,
+                              incomingBaseHlc: payload.baseHlc,
+                              existingHlc: existingPbHlHlc,
+                              remoteDeviceId: payload.senderDeviceId,
+                              remoteDeviceName: senderName,
+                              tombstone: tombstones.get(tbKey),
+                              now,
+                            });
                       if (
                         (res.action === 'insert' || res.action === 'update') &&
                         res.highlight
@@ -2396,43 +3505,437 @@ export class SyncEngine {
 
       if (!pullRes.hasMore) break;
     }
+
+    return { sawRetentionGap, maxServerKeyEpoch };
+  }
+
+  async #verifyDeviceMetaPacket(
+    state: SyncStateRecord,
+    knownDevices: Map<string, PairedDeviceRecord>,
+    packet: EncryptedSyncPacket,
+    payload: SyncOperationPayload
+  ): Promise<
+    | { status: 'rejected' }
+    | { status: 'defer_unknown_sender' }
+    | {
+        status: 'verified';
+        senderUpdate?: { name: string; metaHlc: string };
+        rosterHlc?: string;
+        confirmedPermanentEcdh?: JsonWebKey;
+        newRosterPeers: DeviceRosterEntry[];
+      }
+  > {
+    if (
+      !state.groupId ||
+      payload.entityType !== 'device_meta' ||
+      payload.action !== 'upsert' ||
+      !payload.data
+    ) {
+      return { status: 'rejected' };
+    }
+
+    const data = payload.data;
+    if (
+      data.deviceMetaVersion !== PAIRING_PROTOCOL_VERSION ||
+      packet.groupId !== state.groupId ||
+      data.groupId !== state.groupId ||
+      payload.senderDeviceId !== packet.senderDeviceId ||
+      payload.entityId !== payload.senderDeviceId ||
+      (data.deviceId !== undefined && data.deviceId !== payload.senderDeviceId)
+    ) {
+      return { status: 'rejected' };
+    }
+
+    // Never self-echo or allow unknown/revoked devices to authenticate themselves.
+    if (payload.senderDeviceId === state.deviceId) {
+      return { status: 'rejected' };
+    }
+
+    const sender = knownDevices.get(payload.senderDeviceId);
+    if (!sender) {
+      return { status: 'defer_unknown_sender' };
+    }
+    if (sender.revokedAt || !sender.identitySignPubJwk || !sender.identityEcdhPubJwk) {
+      return { status: 'rejected' };
+    }
+
+    if (typeof data.name !== 'string' || !data.name.trim()) {
+      return { status: 'rejected' };
+    }
+    const cleanName = data.name.trim().slice(0, 64);
+
+    // Strictly reject any attempt to substitute a known peer's pinned signing key.
+    if (!areSameCanonicalPublicP256Jwks(data.identitySignPubJwk, sender.identitySignPubJwk)) {
+      return { status: 'rejected' };
+    }
+
+    const cleanSenderSign = sanitizePublicP256Jwk(sender.identitySignPubJwk)!;
+    const incomingEcdh = sanitizePublicP256Jwk(data.identityEcdhPubJwk);
+    if (!incomingEcdh) {
+      return { status: 'rejected' };
+    }
+
+    // M11 + F1: Once a peer's permanent ECDH key is verified, it is strictly immutable.
+    // An unconfirmed peer (`identityEcdhVerified === false`) may register its permanent ECDH
+    // key exactly once via a validly ECDSA-signed device_meta, provided it is distinct from
+    // any recorded ephemeral pairing ECDH key.
+    let confirmedPermanentEcdh: JsonWebKey | undefined;
+    let cleanSenderEcdh: JsonWebKey;
+    if (sender.identityEcdhVerified === false) {
+      if (
+        sender.ephemeralPairingEcdhJwk &&
+        areSameCanonicalPublicP256Jwks(incomingEcdh, sender.ephemeralPairingEcdhJwk)
+      ) {
+        return { status: 'rejected' };
+      }
+      cleanSenderEcdh = incomingEcdh;
+      confirmedPermanentEcdh = incomingEcdh;
+    } else {
+      if (!areSameCanonicalPublicP256Jwks(incomingEcdh, sender.identityEcdhPubJwk)) {
+        return { status: 'rejected' };
+      }
+      cleanSenderEcdh = sanitizePublicP256Jwk(sender.identityEcdhPubJwk)!;
+    }
+
+    // Validate and authenticate optional roster payload BEFORE checking metaSig.
+    const hasAnyRosterField =
+      data.roster !== undefined ||
+      data.rosterSig !== undefined ||
+      data.rosterTimestampMs !== undefined ||
+      data.rosterNonce !== undefined;
+
+    let rosterDigest: string | undefined;
+    let rosterHlc: string | undefined;
+    const newRosterPeers: DeviceRosterEntry[] = [];
+
+    if (hasAnyRosterField) {
+      if (
+        !Array.isArray(data.roster) ||
+        data.roster.length === 0 ||
+        typeof data.rosterSig !== 'string' ||
+        typeof data.rosterTimestampMs !== 'number' ||
+        !Number.isSafeInteger(data.rosterTimestampMs) ||
+        data.rosterTimestampMs <= 0 ||
+        typeof data.rosterNonce !== 'string' ||
+        data.rosterNonce.length === 0 ||
+        data.rosterNonce.length > 128
+      ) {
+        return { status: 'rejected' };
+      }
+
+      const normalizedRoster: DeviceRosterEntry[] = [];
+      const seenRosterIds = new Set<string>();
+      for (const rawEntry of data.roster) {
+        if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+          return { status: 'rejected' };
+        }
+        const entry = rawEntry as Record<string, unknown>;
+        if (
+          typeof entry.deviceId !== 'string' ||
+          entry.deviceId.length < 8 ||
+          entry.deviceId.length > 128 ||
+          seenRosterIds.has(entry.deviceId) ||
+          typeof entry.name !== 'string' ||
+          !entry.name.trim()
+        ) {
+          return { status: 'rejected' };
+        }
+        const entrySign = sanitizePublicP256Jwk(entry.identitySignPubJwk);
+        const entryEcdh = sanitizePublicP256Jwk(entry.identityEcdhPubJwk);
+        if (!entrySign || !entryEcdh) {
+          return { status: 'rejected' };
+        }
+        seenRosterIds.add(entry.deviceId);
+        normalizedRoster.push({
+          deviceId: entry.deviceId,
+          name: entry.name.trim().slice(0, 64),
+          identitySignPubJwk: entrySign,
+          identityEcdhPubJwk: entryEcdh,
+        });
+      }
+
+      // Reject stale/replayed rosters issued before this device joined or older than last accepted roster from sender.
+      if (!seenRosterIds.has(state.deviceId)) {
+        return { status: 'rejected' };
+      }
+      if (sender.rosterHlc && compareHlc(payload.hlc, sender.rosterHlc) <= 0) {
+        return { status: 'rejected' };
+      }
+
+      // Verify issuer's canonical rosterSig strictly against the locally pinned signing key.
+      const rosterSigOk = await verifyDeviceRosterSignature({
+        publicJwk: cleanSenderSign,
+        signatureBase64: data.rosterSig,
+        fields: {
+          groupId: state.groupId,
+          issuerDeviceId: payload.senderDeviceId,
+          roster: normalizedRoster,
+          rosterTimestampMs: data.rosterTimestampMs,
+          rosterNonce: data.rosterNonce,
+        },
+      });
+      if (!rosterSigOk) {
+        return { status: 'rejected' };
+      }
+
+      // Fail closed if any roster entry conflicts with local or already-pinned keys.
+      for (const entry of normalizedRoster) {
+        if (entry.deviceId === state.deviceId) {
+          if (
+            !areSameCanonicalPublicP256Jwks(entry.identitySignPubJwk, state.identitySignPublicJwk) ||
+            !areSameCanonicalPublicP256Jwks(entry.identityEcdhPubJwk, state.identityEcdhPublicJwk)
+          ) {
+            return { status: 'rejected' };
+          }
+          continue;
+        }
+        const existing = knownDevices.get(entry.deviceId);
+        if (existing) {
+          if (
+            !areSameCanonicalPublicP256Jwks(entry.identitySignPubJwk, existing.identitySignPubJwk) ||
+            !areSameCanonicalPublicP256Jwks(entry.identityEcdhPubJwk, existing.identityEcdhPubJwk)
+          ) {
+            return { status: 'rejected' };
+          }
+          continue;
+        }
+        newRosterPeers.push(entry);
+      }
+
+      rosterDigest = await computeDeviceRosterDigest({
+        groupId: state.groupId,
+        issuerDeviceId: payload.senderDeviceId,
+        roster: normalizedRoster,
+        rosterTimestampMs: data.rosterTimestampMs,
+        rosterNonce: data.rosterNonce,
+        rosterSig: data.rosterSig,
+      });
+      rosterHlc = payload.hlc;
+    }
+
+    // Verify outer device_meta signature strictly against locally pinned sender.identitySignPubJwk.
+    const metaSigOk = await verifyDeviceMetaSignature({
+      publicJwk: cleanSenderSign,
+      signatureBase64: data.metaSig,
+      fields: {
+        groupId: state.groupId,
+        senderDeviceId: payload.senderDeviceId,
+        opId: payload.opId,
+        deviceSeq: payload.deviceSeq,
+        hlc: payload.hlc,
+        name: cleanName,
+        identitySignPubJwk: cleanSenderSign,
+        identityEcdhPubJwk: cleanSenderEcdh,
+        ...(rosterDigest !== undefined ? { rosterDigest } : {}),
+      },
+    });
+    if (!metaSigOk) {
+      return { status: 'rejected' };
+    }
+
+    // Ignore stale self-announcement replays for name rollback while still allowing strictly newer rosters.
+    const isFreshMeta = !sender.metaHlc || compareHlc(payload.hlc, sender.metaHlc) > 0;
+    return {
+      status: 'verified',
+      ...(isFreshMeta ? { senderUpdate: { name: cleanName, metaHlc: payload.hlc } } : {}),
+      ...(rosterHlc ? { rosterHlc } : {}),
+      ...(confirmedPermanentEcdh ? { confirmedPermanentEcdh } : {}),
+      newRosterPeers,
+    };
   }
 
   async #tryApplyKeyRotation(
     state: SyncStateRecord,
+    packet: EncryptedSyncPacket,
     payload: SyncOperationPayload
   ): Promise<SyncStateRecord | null> {
-    if (!state.identityEcdhPrivateKey || !payload.data) return null;
-    const newKeyEpoch = Number(payload.data.newKeyEpoch);
-    const bundles = payload.data.bundles as Record<string, unknown> | undefined;
-    if (!Number.isSafeInteger(newKeyEpoch) || newKeyEpoch <= state.keyEpoch || !bundles) {
+    if (
+      !state.groupId ||
+      !state.identityEcdhPrivateKey ||
+      payload.entityType !== 'key_rotation' ||
+      payload.action !== 'upsert' ||
+      !payload.data
+    ) {
       return null;
     }
-    const myBundle = bundles[state.deviceId];
-    if (!myBundle || typeof myBundle !== 'object') return null;
 
-    // Verify sender is a known, non-revoked trusted device
+    // Bind envelope and inner payload identities to the local group and reject self-sent rotations.
+    if (
+      packet.groupId !== state.groupId ||
+      payload.data.groupId !== state.groupId ||
+      payload.senderDeviceId !== packet.senderDeviceId ||
+      payload.senderDeviceId === state.deviceId
+    ) {
+      return null;
+    }
+
+    const oldKeyEpoch = payload.data.oldKeyEpoch;
+    const newKeyEpoch = payload.data.newKeyEpoch;
+    if (
+      typeof oldKeyEpoch !== 'number' ||
+      !Number.isSafeInteger(oldKeyEpoch) ||
+      oldKeyEpoch !== packet.keyEpoch ||
+      typeof newKeyEpoch !== 'number' ||
+      !Number.isSafeInteger(newKeyEpoch) ||
+      newKeyEpoch <= state.keyEpoch ||
+      newKeyEpoch !== oldKeyEpoch + 1 ||
+      payload.entityId !== `epoch-${newKeyEpoch}`
+    ) {
+      return null;
+    }
+
+    const bundles = normalizeKeyRotationBundles(payload.data.bundles);
+    if (!bundles) return null;
+    const myBundle = bundles[state.deviceId];
+    if (
+      !myBundle ||
+      myBundle.purpose !== 'key_rotation' ||
+      myBundle.fromDeviceId !== payload.senderDeviceId ||
+      myBundle.toDeviceId !== state.deviceId ||
+      myBundle.keyEpoch !== newKeyEpoch ||
+      myBundle.contextId !== `epoch-${newKeyEpoch}`
+    ) {
+      return null;
+    }
+
+    // Strictly trust only the pinned local identity key of a known, non-revoked peer.
+    // Never trust any public key embedded in the rotation packet itself.
     const devices = await this.#store.getAllDevices();
     const sender = devices.find((d) => d.deviceId === payload.senderDeviceId);
-    if (!sender || sender.revokedAt) return null;
+    if (!sender || sender.revokedAt || !sender.identitySignPubJwk) {
+      return null;
+    }
 
-    const newSyncKey = await unwrapSyncKeyForEpochRotation({
-      bundle: myBundle as Parameters<typeof unwrapSyncKeyForEpochRotation>[0]['bundle'],
-      myIdentityEcdhPrivateKey: state.identityEcdhPrivateKey,
-      expectedFromDeviceId: payload.senderDeviceId,
-      myDeviceId: state.deviceId,
-      expectedNewKeyEpoch: newKeyEpoch,
+    // Verify sender's ECDSA P-256 signature BEFORE unwrapping or mutating state/epoch.
+    const signatureValid = await verifyKeyRotationSignature({
+      publicJwk: sender.identitySignPubJwk,
+      signatureBase64: payload.data.signature,
+      fields: {
+        groupId: state.groupId,
+        senderDeviceId: payload.senderDeviceId,
+        opId: payload.opId,
+        deviceSeq: payload.deviceSeq,
+        hlc: payload.hlc,
+        oldKeyEpoch,
+        newKeyEpoch,
+        bundles,
+      },
     });
+    if (!signatureValid) {
+      return null;
+    }
 
-    const prevKeys: Record<number, CryptoKey> = {
+    let newSyncKey: CryptoKey;
+    try {
+      newSyncKey = await unwrapSyncKeyForEpochRotation({
+        bundle: myBundle,
+        myIdentityEcdhPrivateKey: state.identityEcdhPrivateKey,
+        expectedFromDeviceId: payload.senderDeviceId,
+        myDeviceId: state.deviceId,
+        expectedNewKeyEpoch: newKeyEpoch,
+      });
+    } catch {
+      return null;
+    }
+
+    const now = this.#now();
+    const rawPrevKeys: Record<number, CryptoKey> = {
       ...(state.previousSyncKeys ?? {}),
       ...(state.syncKey ? { [state.keyEpoch]: state.syncKey } : {}),
     };
+    const rawReplacedAt: Record<number, number> = {
+      ...(state.previousSyncKeyReplacedAt ?? {}),
+      [state.keyEpoch]: now,
+    };
+    const pruned = prunePreviousSyncKeys(rawPrevKeys, rawReplacedAt, newKeyEpoch, now);
     return {
       ...state,
       keyEpoch: newKeyEpoch,
       syncKey: newSyncKey,
-      previousSyncKeys: prevKeys,
+      previousSyncKeys: pruned.previousSyncKeys,
+      previousSyncKeyReplacedAt: pruned.previousSyncKeyReplacedAt,
     };
+  }
+
+  /**
+   * F7: Safely allows ACKing a duplicate already-applied `key_rotation` packet
+   * (e.g. after a lost ACK response) ONLY after verifying:
+   * 1. Exact opId, senderDeviceId, deviceSeq, and hlc match `syncAppliedOps`.
+   * 2. Group, epoch (+1, <= current), and entityId match envelope/state.
+   * 3. Sender remains known, unrevoked, and pinned locally.
+   * 4. ECDSA signature verifies against sender's pinned `identitySignPubJwk`.
+   */
+  async #shouldAckDuplicateKeyRotation(
+    state: SyncStateRecord,
+    knownDevices: Map<string, PairedDeviceRecord>,
+    packet: EncryptedSyncPacket,
+    payload: SyncOperationPayload
+  ): Promise<boolean> {
+    if (
+      !this.#store.getAppliedOp ||
+      !state.groupId ||
+      payload.entityType !== 'key_rotation' ||
+      payload.action !== 'upsert' ||
+      !payload.data
+    ) {
+      return false;
+    }
+    if (
+      packet.groupId !== state.groupId ||
+      payload.data.groupId !== state.groupId ||
+      payload.senderDeviceId !== packet.senderDeviceId ||
+      payload.senderDeviceId === state.deviceId
+    ) {
+      return false;
+    }
+
+    const oldKeyEpoch = payload.data.oldKeyEpoch;
+    const newKeyEpoch = payload.data.newKeyEpoch;
+    if (
+      typeof oldKeyEpoch !== 'number' ||
+      !Number.isSafeInteger(oldKeyEpoch) ||
+      oldKeyEpoch !== packet.keyEpoch ||
+      typeof newKeyEpoch !== 'number' ||
+      !Number.isSafeInteger(newKeyEpoch) ||
+      newKeyEpoch !== oldKeyEpoch + 1 ||
+      newKeyEpoch > state.keyEpoch ||
+      payload.entityId !== `epoch-${newKeyEpoch}`
+    ) {
+      return false;
+    }
+
+    const bundles = normalizeKeyRotationBundles(payload.data.bundles);
+    if (!bundles) return false;
+
+    const applied = await this.#store.getAppliedOp(payload.opId);
+    if (
+      !applied ||
+      applied.opId !== payload.opId ||
+      applied.senderDeviceId !== payload.senderDeviceId ||
+      applied.deviceSeq !== payload.deviceSeq ||
+      applied.hlc !== payload.hlc
+    ) {
+      return false;
+    }
+
+    const sender = knownDevices.get(payload.senderDeviceId);
+    if (!sender || sender.revokedAt || !sender.identitySignPubJwk) {
+      return false;
+    }
+
+    return verifyKeyRotationSignature({
+      publicJwk: sender.identitySignPubJwk,
+      signatureBase64: payload.data.signature,
+      fields: {
+        groupId: state.groupId,
+        senderDeviceId: payload.senderDeviceId,
+        opId: payload.opId,
+        deviceSeq: payload.deviceSeq,
+        hlc: payload.hlc,
+        oldKeyEpoch,
+        newKeyEpoch,
+        bundles,
+      },
+    });
   }
 }

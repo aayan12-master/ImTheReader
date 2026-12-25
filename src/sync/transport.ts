@@ -1,4 +1,9 @@
-import type { EncryptedSyncPacket, WrappedKeyBundle } from '../types/sync';
+import type {
+  EncryptedSyncPacket,
+  PairingRevealA,
+  PairingRevealB,
+  WrappedKeyBundle,
+} from '../types/sync';
 import { signSyncRequest } from './crypto';
 
 export class RelayHttpError extends Error {
@@ -31,6 +36,7 @@ export interface RelayTransportOptions {
 }
 
 export interface RelayPairInitResponse {
+  v: 2;
   pairingId: string;
   groupId: string;
   expiresAt: number;
@@ -39,23 +45,37 @@ export interface RelayPairInitResponse {
 }
 
 export interface RelayPairClaimResponse {
+  v: 2;
   pairingId: string;
-  ePubA: JsonWebKey;
+  groupId: string;
+  initiatorDeviceId: string;
+  commitA: string;
   pubSignA: JsonWebKey;
   expiresAt: number;
 }
 
 export interface RelayPairStatusResponse {
+  v: 2;
   pairingId: string;
   status: 'waiting' | 'claimed' | 'approved' | 'expired';
   expiresAt: number;
   claimerDeviceId?: string | null;
-  ePubB?: JsonWebKey | null;
   pubSignB?: JsonWebKey | null;
+  commitB?: string | null;
+  revealA?: PairingRevealA | null;
+  revealB?: PairingRevealB | null;
   encDeviceInfoB?: string | null;
 }
 
+export interface RelayPairRevealResponse {
+  v: 2;
+  pairingId: string;
+  role: 'initiator' | 'claimer';
+  accepted: boolean;
+}
+
 export interface RelayPairApproveResponse {
+  v: 2;
   pairingId: string;
   status: 'approved';
   registeredDeviceId: string;
@@ -63,12 +83,20 @@ export interface RelayPairApproveResponse {
 }
 
 export type RelayPairResultResponse =
-  | { status: 'pending'; expiresAt: number }
   | {
+      v: 2;
+      status: 'pending';
+      stage: 'awaiting_initiator_reveal' | 'awaiting_claimer_reveal' | 'awaiting_approval';
+      expiresAt: number;
+      revealA?: PairingRevealA | null;
+    }
+  | {
+      v: 2;
       status: 'approved';
       groupId: string;
       initiatorDeviceId: string;
       initiatorPubSignJwk: JsonWebKey;
+      revealA: PairingRevealA;
       wrappedBundle: WrappedKeyBundle;
       rosterSig: string;
       keyEpoch: number;
@@ -216,9 +244,10 @@ export class RelayTransport {
   pairInit(
     auth: RelayAuthContext,
     body: {
+      v: 2;
       lookupId: string;
       groupId: string;
-      ePubA: JsonWebKey;
+      commitA: string;
       pubSignA?: JsonWebKey;
       ttlMs?: number;
     }
@@ -229,13 +258,43 @@ export class RelayTransport {
   pairClaim(
     auth: RelayAuthContext,
     body: {
+      v: 2;
       lookupId: string;
-      ePubB: JsonWebKey;
+      commitB: string;
       pubSignB: JsonWebKey;
       encDeviceInfoB?: string;
     }
   ): Promise<RelayPairClaimResponse> {
     return this.#request({ method: 'POST', path: '/v1/pair/claim', body, auth });
+  }
+
+  pairReveal(
+    auth: RelayAuthContext,
+    pairingId: string,
+    body:
+      | {
+          v: 2;
+          role: 'initiator';
+          ePubA: JsonWebKey;
+          idEcdhPubA: JsonWebKey;
+          nonceA: string;
+          sigA: string;
+        }
+      | {
+          v: 2;
+          role: 'claimer';
+          ePubB: JsonWebKey;
+          idEcdhPubB: JsonWebKey;
+          nonceB: string;
+          sigB: string;
+        }
+  ): Promise<RelayPairRevealResponse> {
+    return this.#request({
+      method: 'POST',
+      path: `/v1/pair/${encodeURIComponent(pairingId)}/reveal`,
+      body,
+      auth,
+    });
   }
 
   pairStatus(
@@ -253,6 +312,7 @@ export class RelayTransport {
     auth: RelayAuthContext,
     pairingId: string,
     body: {
+      v: 2;
       claimerDeviceId: string;
       claimerPubSignJwk: JsonWebKey;
       wrappedBundle: WrappedKeyBundle;
@@ -321,12 +381,21 @@ export class RelayTransport {
 
   advanceEpoch(
     auth: RelayAuthContext,
-    newKeyEpoch: number
-  ): Promise<{ groupId: string; currentKeyEpoch: number }> {
+    newKeyEpoch: number,
+    rotationToken?: string
+  ): Promise<{
+    groupId: string;
+    currentKeyEpoch: number;
+    idempotentReplay?: boolean;
+    rotationToken?: string;
+  }> {
     return this.#request({
       method: 'POST',
       path: '/v1/sync/epoch',
-      body: { newKeyEpoch },
+      body: {
+        newKeyEpoch,
+        ...(rotationToken !== undefined ? { rotationToken } : {}),
+      },
       auth,
     });
   }
