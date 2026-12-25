@@ -47,6 +47,7 @@ interface SyncContextValue {
   conflicts: SyncConflictRecord[];
   pendingBooks: SyncPendingBookRecord[];
   refreshSyncState: () => Promise<void>;
+  refreshDevicePresence: (options?: { force?: boolean }) => Promise<void>;
   syncNow: () => Promise<SyncResultSummary>;
   startPairingAsInitiator: (params: {
     serverUrl: string;
@@ -143,6 +144,16 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({
     await loadAuxState();
   }, [loadAuxState]);
 
+  const refreshDevicePresence = useCallback(
+    async (options?: { force?: boolean }) => {
+      const updated = await engineRef.current!.refreshDevicePresence(options);
+      if (updated || options?.force) {
+        await loadAuxState();
+      }
+    },
+    [loadAuxState]
+  );
+
   useEffect(() => {
     const engine = engineRef.current!;
     registerActiveSyncEngine(engine);
@@ -238,6 +249,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({
       conflicts,
       pendingBooks,
       refreshSyncState,
+      refreshDevicePresence,
       syncNow,
       startPairingAsInitiator,
       pollInitiatorPairingStatus,
@@ -258,6 +270,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({
       conflicts,
       pendingBooks,
       refreshSyncState,
+      refreshDevicePresence,
       syncNow,
       startPairingAsInitiator,
       pollInitiatorPairingStatus,

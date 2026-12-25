@@ -523,6 +523,7 @@ export class SyncEngine {
   #status: SyncStatus = 'disabled';
   #activeSyncPromise: Promise<SyncResultSummary> | null = null;
   #syncRequestedAgain = false;
+  #lastPresenceFetchAt = 0;
   #pendingInitSession: {
     session: PendingInitiatorPairing;
     ephemeralPrivateKey: CryptoKey;
@@ -951,6 +952,7 @@ export class SyncEngine {
       identityEcdhVerified: true,
       identityEcdhSource: 'self',
       pairedAt: this.#now(),
+      lastSeenAt: this.#now(),
       isCurrentDevice: true,
     });
 
@@ -1534,6 +1536,7 @@ export class SyncEngine {
       identityEcdhVerified: true,
       identityEcdhSource: 'self',
       pairedAt: this.#now(),
+      lastSeenAt: this.#now(),
       isCurrentDevice: true,
     });
     const cleanInitiatorSign = sanitizePublicP256Jwk(active.session.initiatorPubSignJwk);
@@ -2024,6 +2027,91 @@ export class SyncEngine {
     await this.#emitStatus();
   }
 
+  /**
+   * Fetches device presence timestamps from the authenticated GET /v1/devices endpoint
+   * and merges ONLY monotonic `lastSeenAt` updates for already-known, verified, pinned,
+   * non-revoked devices. Never adds unknown devices, never overwrites pinned keys/identity,
+   * and never clears local revocation state.
+   */
+  async refreshDevicePresence(options?: {
+    force?: boolean;
+    emitStatus?: boolean;
+  }): Promise<boolean> {
+    if (!this.#isOnline()) return false;
+    const now = this.#now();
+    if (
+      !options?.force &&
+      this.#lastPresenceFetchAt > 0 &&
+      now - this.#lastPresenceFetchAt < 60_000
+    ) {
+      return false;
+    }
+
+    const state = await this.#store.getState();
+    if (
+      !state?.enabled ||
+      !state.serverUrl ||
+      !state.groupId ||
+      !state.syncKey ||
+      !state.identitySignPrivateKey
+    ) {
+      return false;
+    }
+
+    this.#lastPresenceFetchAt = now;
+    try {
+      const transport = this.#createTransport(state.serverUrl);
+      const auth = {
+        deviceId: state.deviceId,
+        signPrivateKey: state.identitySignPrivateKey,
+      };
+      const devList = await transport.listDevices(auth);
+      if (devList.groupId !== state.groupId || !Array.isArray(devList.devices)) {
+        return false;
+      }
+
+      const localDevices = await this.#store.getAllDevices();
+      const localById = new Map(localDevices.map((d) => [d.deviceId, d]));
+      let updated = false;
+
+      for (const remote of devList.devices) {
+        if (
+          typeof remote.deviceId !== 'string' ||
+          typeof remote.lastSeenAt !== 'number' ||
+          !Number.isFinite(remote.lastSeenAt) ||
+          remote.lastSeenAt <= 0
+        ) {
+          continue;
+        }
+        const existing = localById.get(remote.deviceId);
+        // Strictly ignore unknown devices, revoked devices, and unverified entries.
+        if (
+          !existing ||
+          existing.revokedAt ||
+          existing.identityEcdhVerified === false
+        ) {
+          continue;
+        }
+        const nextLastSeen = Math.max(existing.lastSeenAt ?? 0, remote.lastSeenAt);
+        if (nextLastSeen > (existing.lastSeenAt ?? 0)) {
+          await this.#store.putDevice({
+            ...existing,
+            lastSeenAt: nextLastSeen,
+          });
+          updated = true;
+        }
+      }
+
+      if (updated && options?.emitStatus !== false) {
+        await this.#emitStatus(state);
+      }
+      return updated;
+    } catch {
+      // Presence refresh is strictly non-fatal and must never block or fail sync.
+      return false;
+    }
+  }
+
   async resolveConflict(
     conflictId: string,
     choice: 'keep_local' | 'use_remote' | 'merged',
@@ -2286,6 +2374,22 @@ export class SyncEngine {
             lastError: undefined,
           };
           await this.#store.saveState(updated);
+          // Monotonically advance current device's local lastSeenAt after successful sync.
+          const currentDevices = await this.#store.getAllDevices();
+          const selfDev = currentDevices.find(
+            (d) =>
+              d.isCurrentDevice &&
+              d.deviceId === updated.deviceId &&
+              !d.revokedAt
+          );
+          if (selfDev) {
+            const nextSelfSeen = Math.max(selfDev.lastSeenAt ?? 0, now);
+            if (nextSelfSeen > (selfDev.lastSeenAt ?? 0)) {
+              await this.#store.putDevice({ ...selfDev, lastSeenAt: nextSelfSeen });
+            }
+          }
+          // Non-fatal server presence refresh for already-known pinned peers.
+          await this.refreshDevicePresence({ force: true, emitStatus: false });
           if (this.#store.pruneAppliedOpsBefore) {
             await this.#store
               .pruneAppliedOpsBefore(now - APPLIED_OPS_PRUNE_AGE_MS, APPLIED_OPS_PRUNE_BATCH)
@@ -2767,6 +2871,27 @@ export class SyncEngine {
 
               const senderName = devicesById.get(payload.senderDeviceId)?.name;
 
+              // Monotonically update lastSeenAt for already-known, verified, non-revoked senders
+              // on any authenticated decrypted packet (not only device_meta).
+              if (payload.entityType !== 'device_meta') {
+                const knownSender = devicesById.get(payload.senderDeviceId);
+                if (
+                  knownSender &&
+                  !knownSender.revokedAt &&
+                  knownSender.identityEcdhVerified !== false
+                ) {
+                  const nextSeen = Math.max(knownSender.lastSeenAt ?? 0, now);
+                  if (nextSeen > (knownSender.lastSeenAt ?? 0)) {
+                    const touchedSender: PairedDeviceRecord = {
+                      ...knownSender,
+                      lastSeenAt: nextSeen,
+                    };
+                    devicesById.set(knownSender.deviceId, touchedSender);
+                    await writes.putDevice(touchedSender);
+                  }
+                }
+              }
+
               if (payload.entityType === 'key_rotation') {
                 appliedCount += 1;
               } else if (payload.entityType === 'snapshot_request') {
@@ -2801,7 +2926,7 @@ export class SyncEngine {
                           identityEcdhSource: 'signed_device_meta' as const,
                         }
                       : {}),
-                    lastSeenAt: now,
+                    lastSeenAt: Math.max(existingSender.lastSeenAt ?? 0, now),
                   };
                   // Strictly preserve pinned identitySignPubJwk and already-verified identityEcdhPubJwk.
                   devicesById.set(existingSender.deviceId, nextSender);

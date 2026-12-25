@@ -115,6 +115,7 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
     conflicts,
     pendingBooks,
     refreshSyncState,
+    refreshDevicePresence,
     syncNow,
     startPairingAsInitiator,
     pollInitiatorPairingStatus,
@@ -191,12 +192,21 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
     }
   }, [statusSnapshot.status, statusSnapshot.lastError, busyAction]);
 
-  // Countdown tick while a pairing code is active
+  // Refresh relative-time labels every 60s while Sync & Devices is mounted
+  // (and every 1s while an active pairing countdown is displayed).
   useEffect(() => {
-    if (!initPairing && !joinPairing) return;
-    const id = window.setInterval(() => setClockTick(Date.now()), 1000);
+    const intervalMs = initPairing || joinPairing ? 1000 : 60_000;
+    const id = window.setInterval(() => setClockTick(Date.now()), intervalMs);
     return () => window.clearInterval(id);
   }, [initPairing, joinPairing]);
+
+  // Refresh known-peer presence timestamps (throttled in SyncEngine) when paired & online.
+  useEffect(() => {
+    if (!statusSnapshot.paired || !statusSnapshot.enabled || !navigator.onLine) {
+      return;
+    }
+    void refreshDevicePresence();
+  }, [statusSnapshot.paired, statusSnapshot.enabled, refreshDevicePresence]);
 
   // Gentle auto-poll during active pairing (stops cleanly once SAS is ready/claimed/approved/expired,
   // and immediately surfaces fatal/tampering errors or repeated transient errors — F6).
@@ -723,7 +733,7 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
             className="mt-1 text-sm font-semibold tabular-nums"
           >
             {statusSnapshot.lastSyncedAt
-              ? formatRelativeTime(statusSnapshot.lastSyncedAt)
+              ? formatRelativeTime(statusSnapshot.lastSyncedAt, clockTick)
               : 'Never'}
           </p>
         </div>
@@ -1268,15 +1278,22 @@ export const SyncDevicesSection: React.FC<SyncDevicesSectionProps> = ({
                             {isRevoked ? 'Revoked' : 'Active'}
                           </span>
                         </div>
-                        <p className="mt-0.5 text-[11px] text-[var(--site-muted)]">
+                        <p
+                          className="mt-0.5 text-[11px] text-[var(--site-muted)]"
+                          title={
+                            device.lastSeenAt
+                              ? `${new Date(device.lastSeenAt).toLocaleString()} (updated on sync; ~10 min server interval)`
+                              : 'Updated after sync (~10 min server interval)'
+                          }
+                        >
                           Last seen:{' '}
                           {device.lastSeenAt
-                            ? formatRelativeTime(device.lastSeenAt)
+                            ? formatRelativeTime(device.lastSeenAt, clockTick)
                             : device.isCurrentDevice
                               ? 'Active now'
                               : 'Not seen yet'}
                           {isRevoked && device.revokedAt
-                            ? ` · Revoked ${formatRelativeTime(device.revokedAt)}`
+                            ? ` · Revoked ${formatRelativeTime(device.revokedAt, clockTick)}`
                             : ''}
                         </p>
                       </div>

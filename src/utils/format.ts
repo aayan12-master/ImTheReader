@@ -27,9 +27,9 @@ export function formatShortDate(timestamp?: number): string {
   return SHORT_DATE_FORMATTER.format(new Date(timestamp));
 }
 
-export function formatRelativeTime(timestamp?: number): string {
+export function formatRelativeTime(timestamp?: number, nowMs = Date.now()): string {
   if (!timestamp) return 'Never';
-  const diffSec = Math.floor((Date.now() - timestamp) / 1000);
+  const diffSec = Math.floor((nowMs - timestamp) / 1000);
   if (diffSec < 60) return 'Just now';
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;

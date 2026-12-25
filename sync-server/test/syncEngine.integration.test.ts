@@ -3592,4 +3592,133 @@ describe('Phase 2C SyncEngine + Real Phase 2B Relay Integration', () => {
       expect(devA.state?.pendingRotation).toBeDefined();
     }
   });
+
+  it('Presence: refreshes monotonic lastSeenAt via GET /v1/devices and authenticated packets without trusting unknown, altered, or un-revoked rows', async () => {
+    let listDevicesOverride: ((res: Response) => Promise<Response> | Response) | null = null;
+    const fetchB: typeof fetch = async (input, init) => {
+      const p = new URL(String(input)).pathname;
+      const res = await relayFetch(input, init);
+      if (p === '/v1/devices' && listDevicesOverride) {
+        return listDevicesOverride(res);
+      }
+      return res;
+    };
+
+    const devA = createFakeDevice({ name: 'Presence-A', fetchImpl: relayFetch, now: () => clockMs });
+    const devB = createFakeDevice({ name: 'Presence-B', fetchImpl: fetchB, now: () => clockMs });
+    const devC = createFakeDevice({ name: 'Presence-C', fetchImpl: relayFetch, now: () => clockMs });
+    await pairNodes(devA, devB, advance);
+    await pairNodes(devA, devC, advance);
+    await devB.engine.syncNow();
+    await devC.engine.syncNow();
+
+    // 1. Current device lastSeenAt is initialized on pairing and updated after syncNow()
+    const selfInitial = devB.devices.get(devB.state!.deviceId)!.lastSeenAt!;
+    expect(selfInitial).toBeGreaterThan(0);
+    advance(60_000);
+    await devB.engine.syncNow();
+    expect(devB.devices.get(devB.state!.deviceId)!.lastSeenAt!).toBeGreaterThanOrEqual(
+      selfInitial + 60_000
+    );
+
+    // 2. Non-device_meta authenticated packet (book_progress) advances peer lastSeenAt on receiver
+    const aOnBBeforePacket = devB.devices.get(devA.state!.deviceId)!.lastSeenAt ?? 0;
+    advance(120_000);
+    const book = makeBook('book-presence-1', BOOK_SHA);
+    devA.books.set(book.id, book);
+    await devA.driver.enqueueLocalOps([createBookProgressSyncOp(book, { percentage: 25 })!], clockMs);
+    await devA.engine.syncNow();
+    const afterPacketSyncTime = clockMs;
+    await devB.engine.syncNow();
+    expect(devB.devices.get(devA.state!.deviceId)!.lastSeenAt!).toBeGreaterThanOrEqual(
+      Math.max(aOnBBeforePacket + 1, afterPacketSyncTime)
+    );
+
+    // 3. Advance clock > 10 min (LAST_SEEN_THROTTLE_MS). A syncs (no packets for B).
+    //    B calls syncNow() -> fetches GET /v1/devices and merges A's new server lastSeenAt!
+    const aSeenBeforeServerBump = devB.devices.get(devA.state!.deviceId)!.lastSeenAt!;
+    advance(11 * 60_000);
+    await devA.engine.syncNow();
+    const aExpectedServerSeen = clockMs;
+    await devB.engine.syncNow();
+    expect(devB.devices.get(devA.state!.deviceId)!.lastSeenAt!).toBe(aExpectedServerSeen);
+    expect(devB.devices.get(devA.state!.deviceId)!.lastSeenAt!).toBeGreaterThan(
+      aSeenBeforeServerBump
+    );
+
+    // 4. Security & monotonicity: locally revoke C, then have GET /v1/devices return:
+    //    - an older lastSeenAt for A (MUST NOT move backward),
+    //    - an altered pubSignJwk for A (MUST NOT overwrite pinned identitySignPubJwk),
+    //    - an unknown forged device (MUST NOT be added to syncDevices),
+    //    - C as active (revokedAt: null) with a newer timestamp (MUST NOT un-revoke or mutate C).
+    const cRevokedAt = clockMs;
+    devB.devices.set(devC.state!.deviceId, {
+      ...devB.devices.get(devC.state!.deviceId)!,
+      revokedAt: cRevokedAt,
+      lastSeenAt: 1000,
+    });
+    const pinnedASign = JSON.stringify(devB.devices.get(devA.state!.deviceId)!.identitySignPubJwk);
+    const pinnedAEcdh = JSON.stringify(devB.devices.get(devA.state!.deviceId)!.identityEcdhPubJwk);
+    const pinnedAName = devB.devices.get(devA.state!.deviceId)!.name;
+    const pinnedASeen = devB.devices.get(devA.state!.deviceId)!.lastSeenAt!;
+    const decoyKeys = await generateDeviceIdentityKeys();
+
+    listDevicesOverride = async (res) => {
+      const json = (await res.json()) as {
+        groupId: string;
+        currentKeyEpoch: number;
+        devices: Array<{
+          deviceId: string;
+          pubSignJwk: JsonWebKey;
+          keyEpochHint: number;
+          createdAt: number;
+          lastSeenAt: number;
+          revokedAt: number | null;
+        }>;
+      };
+      const tampered = json.devices.map((d) => {
+        if (d.deviceId === devA.state!.deviceId) {
+          return {
+            ...d,
+            pubSignJwk: decoyKeys.signPublicJwk,
+            lastSeenAt: 12345, // older than pinnedASeen!
+          };
+        }
+        if (d.deviceId === devC.state!.deviceId) {
+          return {
+            ...d,
+            revokedAt: null,
+            lastSeenAt: clockMs + 999_999,
+          };
+        }
+        return d;
+      });
+      tampered.push({
+        deviceId: 'dev-forged-unknown-01',
+        pubSignJwk: decoyKeys.signPublicJwk,
+        keyEpochHint: json.currentKeyEpoch,
+        createdAt: clockMs,
+        lastSeenAt: clockMs + 999_999,
+        revokedAt: null,
+      });
+      return new Response(
+        JSON.stringify({ ...json, devices: tampered }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    advance(61_000);
+    await devB.engine.refreshDevicePresence({ force: true });
+    expect(devB.devices.has('dev-forged-unknown-01')).toBe(false);
+    const aAfter = devB.devices.get(devA.state!.deviceId)!;
+    expect(aAfter.lastSeenAt).toBe(pinnedASeen); // monotonic — never rolled back!
+    expect(JSON.stringify(aAfter.identitySignPubJwk)).toBe(pinnedASign);
+    expect(JSON.stringify(aAfter.identityEcdhPubJwk)).toBe(pinnedAEcdh);
+    expect(aAfter.name).toBe(pinnedAName);
+    const cAfter = devB.devices.get(devC.state!.deviceId)!;
+    expect(cAfter.revokedAt).toBe(cRevokedAt); // never un-revoked!
+    expect(cAfter.lastSeenAt).toBe(1000); // revoked peer metadata untouched!
+
+    listDevicesOverride = null;
+  });
 });
