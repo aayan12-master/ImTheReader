@@ -31,8 +31,10 @@ import {
   putPairedDevice,
   putSyncConflict,
   resetStuckInFlightOutboxItems,
+  runAtomicConflictResolutionTransaction,
   runAtomicRemoteSyncTransaction,
   saveSyncState,
+  type AtomicConflictResolutionContext,
   type LocalSyncOpDescriptor,
   type RemoteSyncBatchSnapshot,
 } from '../storage/db';
@@ -78,6 +80,12 @@ export interface SyncStoreDriver {
   getPendingBooks: () => Promise<SyncPendingBookRecord[]>;
   getConflicts: () => Promise<SyncConflictRecord[]>;
   putConflict: (conflict: SyncConflictRecord) => Promise<void>;
+  resolveConflictAtomically: (params: {
+    conflictId: string;
+    now: number;
+    chooseText: (conflict: SyncConflictRecord) => string;
+    buildOp: (ctx: AtomicConflictResolutionContext) => LocalSyncOpDescriptor | null;
+  }) => Promise<boolean>;
   getAppliedOp?: (opId: string) => Promise<SyncAppliedOpRecord | undefined>;
   pruneAppliedOpsBefore?: (cutoffMs: number, limit?: number) => Promise<number>;
   getLibrarySnapshot: () => Promise<{
@@ -123,6 +131,7 @@ export function createIdbSyncStoreDriver(): SyncStoreDriver {
     getPendingBooks: getAllSyncPendingBooks,
     getConflicts: getAllSyncConflicts,
     putConflict: putSyncConflict,
+    resolveConflictAtomically: runAtomicConflictResolutionTransaction,
     getAppliedOp: getAppliedSyncOp,
     pruneAppliedOpsBefore: pruneAppliedSyncOpsBefore,
     getLibrarySnapshot: getSyncSnapshotForInitialEnqueue,

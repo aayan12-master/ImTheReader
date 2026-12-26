@@ -1,14 +1,19 @@
-# ImTheReader — Release Notes (Encrypted Sync Hardening & Recovery Release)
+# ImTheReader — Release Notes (Encrypted Sync Hardening & Production History)
 
-**Release status:** Code complete & verified by automated tests; **not yet committed, pushed, migrated remotely, or deployed to production.**  
-**Target release scope:** Phases 2A–2G, G-1 concurrent dual-revocation remediation, L1 CSP report-only rollout, and L-new `advanceEpoch` lost-response recovery.  
-**Baseline commit (`HEAD`):** `3e7ccb0` (`Fix vulnerable development and EPUB dependencies`).
+**Release status:** **Deployed to production** (initial v2 cutover at `46ed187`, followed by frontend stability releases `10571e1` and `dfa89d7`). Phase 3B, Phase 3C-1, and Phase 3C-2 hardening changes are **locally implemented and unreleased**, awaiting review before commit or deployment.
+
+**Official production host:** Cloudflare Pages — `https://imthereader.pages.dev` (Vercel `https://imthereader.vercel.app` is slated for retirement; see Section 14).
+
+**Released baseline commits (`main`):**
+- `46ed187ebfc867eeacf6f292fc062032202db3cf` (`Release: harden encrypted sync and device recovery`) — Phases 2A–2G, G-1, L1 CSP report-only, L-new `advanceEpoch` lost-response recovery.
+- `10571e1c7e8328c0f80c70cb6dc7bbf1e0d5f0a4` (`Fix production refresh stability and device presence`) — hardened `public/sw.js`, `Cache-Control` headers, `ErrorBoundary`, guarded `vite:preloadError`, monotonic `refreshDevicePresence()`.
+- `dfa89d732095eedeb471495b37122e9c457d7041` (`Fix Cloudflare Pages service worker installation`) — canonical `./` shell fetch avoiding Cloudflare Pages `308 /index.html -> /` SW install failure, transient critical-asset retry, legacy cache retention, and `reg.update()` before guarded/manual reloads.
 
 > **Status Distinction**
-> - **Completed implementation:** All changes listed under Sections 2–10 exist in the working tree (30 modified tracked files, 4 untracked files prior to this document).
-> - **Automated test verification:** Passed across TypeScript, Vitest (root & `sync-server`), production Vite build, and 43 Playwright Chromium E2E tests (Section 11).
-> - **Deferred security improvements:** Explicitly preserved and documented in Section 13.
-> - **Operational tasks not yet completed:** Production commit/push, remote D1 backup & migration `0002`, `PAIRING_LOOKUP_SECRET`, coordinated Worker + Pages cutover, and cross-browser/physical-device validation (Section 14). The live Worker (`https://imthereader-sync-relay.aayansayyad168.workers.dev`) currently still serves v1 (`{"ok":true,"apiVersion":1}`).
+> - **Deployed in production (Backend & D1):** Remote D1 `imthereader-sync-relay` has both `0001_init.sql` and `0002_epoch_idempotency.sql` applied; both `PAIRING_LOOKUP_SECRET` and `RATE_LIMIT_SALT` are configured (names only); Worker `imthereader-sync-relay` (`https://imthereader-sync-relay.aayansayyad168.workers.dev`) runs version `d5cf3eef-3616-4c68-aa84-364c0c789c75` (prior v1 version: `5c7d62b2-02f5-4b9e-bce3-22e35a6957e9`), returning `200 {"ok":true,"apiVersion":1,"pairingProtocolVersion":2}` on `GET /v1/health`.
+> - **Deployed in production (Frontend — Cloudflare Pages):** `46ed187` (`9539e1d2-d226-49ab-85d8-a8fa217c2405`), `10571e1` (`84cb5d8c-ce98-4a95-9fc4-243dbe500b85`), and `dfa89d7` (`28b2f0b4-78d5-4f3c-8667-ea449b2b5eca`) deployed to `https://imthereader.pages.dev`.
+> - **Phases 3B, 3C-1, and 3C-2 (local, unreleased):** `L16` atomic conflict resolution, `N2` 5-minute future `lastSeenAt` rejection, `N5` documentation updates, `N1` Vercel retirement preparation (Worker `ALLOWED_ORIGINS` unchanged in this task), mandatory dedicated `PAIRING_LOOKUP_SECRET` enforcement (Phase 3C-1), `L11` `encDeviceInfoB` removal/rejection, `N4` atomic `key_epoch_hint` race fix, and `N3` observability kept disabled (Phase 3C-2).
+> - **Still pending manual verification / future config:** Desktop Firefox, physical Android Chrome, and physical iOS Safari/WebKit testing, custom-relay `connect-src` decision before CSP enforcement (`L1`), and removing `https://imthereader.vercel.app` from `sync-server/wrangler.jsonc` `ALLOWED_ORIGINS` in a future Worker config change.
 
 ---
 
@@ -39,7 +44,7 @@ No changes were made to:
 ## 3. Pairing Protocol v2 Improvements (Phase 2B — H2, plus F4, F9, F11, F12)
 
 - **Stronger pairing codes:** Upgraded from 8 to **12 Crockford Base32 characters** (60 bits CSPRNG entropy) with unbiased Web Crypto sampling and tolerant whitespace-padded paste (`maxLength={32}` on `pair-join-code-input`, F11).
-- **Keyed lookup IDs:** Relay derives stored `pairings.lookup_id` using HMAC-SHA-256 (`PAIRING_LOOKUP_SECRET`, or domain-separated fallback to validated `RATE_LIMIT_SALT` if omitted). Short non-empty `PAIRING_LOOKUP_SECRET` (`< 16` chars) fails closed with `500 server_misconfigured` (F2).
+- **Keyed lookup IDs:** Relay derives stored `pairings.lookup_id` using HMAC-SHA-256 with the dedicated `PAIRING_LOOKUP_SECRET`. (Phase 3C-1, local/unreleased: removed the `RATE_LIMIT_SALT` fallback so `PAIRING_LOOKUP_SECRET` ≥ 16 trimmed chars is mandatory in every environment and missing/empty/whitespace/short values fail closed with `500 server_misconfigured`.)
 - **Commit-before-reveal:** New `POST /v1/pair/:pairingId/reveal` endpoint enforces atomic commit-before-reveal binding both devices' long-term ECDSA signing keys (`pubSignA`, `pubSignB`) and permanent ECDH identity keys (`idEcdhPubA`, `idEcdhPubB`), strictly rejecting reuse of ephemeral pairing keys as permanent identity keys (M11).
 - **Transcript-bound SAS & dual confirmation:** Six-digit SAS is derived from the full canonical pairing transcript and requires explicit confirmation on **both** devices.
 - **Strict v1 downgrade rejection:** Relay rejects non-v2 pairing calls with `400 unsupported_pairing_version` across `/v1/pair/init`, `/v1/pair/claim`, `/v1/pair/:id/reveal`, and `/v1/pair/:id/approve`.
@@ -114,14 +119,14 @@ Implemented across D1 migration `0002_epoch_idempotency.sql`, `sync-server/src/h
   Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' blob: data:; img-src 'self' blob: data:; font-src 'self' blob: data:; connect-src 'self' https://imthereader-sync-relay.aayansayyad168.workers.dev blob:; frame-src 'self' blob:; child-src 'self' blob:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
   ```
 - **Enforcement status:** **NOT enforced.** Zero `Content-Security-Policy` enforcement headers exist in `index.html`, `dist/index.html`, `public/_headers`, or `dist/_headers`.
-- **Automated validation:** `e2e/csp-report-only.spec.ts` verified EPUB/TXT reading, highlights, bookmarks, notes, fullscreen, sync/pairing, service worker, and offline behavior against `dist/` with zero unexpected violations (only 28 expected `disposition: "report"` loopback test-relay `connect-src` events).
-- **Pending before enforcement:** Desktop Firefox, Android Chrome, and iOS Safari/WebKit validation; Vercel header parity (`vercel.json` is not present); policy decision for custom self-hosted relay URLs in `connect-src`.
+- **Automated validation:** `e2e/csp-report-only.spec.ts` verified EPUB/TXT reading, highlights, bookmarks, notes, fullscreen, sync/pairing, service worker, and offline behavior against `dist/` with zero unexpected violations (only 36 expected `disposition: "report"` loopback test-relay `connect-src` events).
+- **Pending before enforcement:** Desktop Firefox, Android Chrome, and iOS Safari/WebKit validation; live `imthereader.pages.dev` header/violation observation; policy decision for custom self-hosted relay URLs in `connect-src`. (Cloudflare Pages is the official production host; Vercel is slated for retirement — no `vercel.json` is planned.)
 
 ---
 
-## 11. Automated Verification & Test Results
+## 11. Automated Verification & Release History
 
-Executed against the current working tree (all exited `0`):
+**Production cutover (`46ed187`) verification results** (all exit code `0`):
 
 | Check | Result | Exit Code |
 |---|---|---|
@@ -133,58 +138,76 @@ Executed against the current working tree (all exited `0`):
 | `npx.cmd playwright test --reporter=list` | `43 passed (3.2m)` (incl. `csp-report-only.spec.ts`, `phase2d-sync-ui.spec.ts` 3/3, `phase2e-sync-security-e2e.spec.ts`) | `0` |
 | `git diff --check` | Passed (no whitespace/conflict-marker errors) | `0` |
 
-*Not yet tested:* Real-device Desktop Firefox, physical Android Chrome, physical iOS Safari/WebKit, and live production post-cutover v2 smoke tests.
+**Subsequent Cloudflare Pages frontend stability releases:**
+- **`10571e1`** (`84cb5d8c-ce98-4a95-9fc4-243dbe500b85`): hardened `public/sw.js`, `Cache-Control` headers, `ErrorBoundary`, guarded `vite:preloadError`, and monotonic `refreshDevicePresence()` via `GET /v1/devices` (root Vitest `9/9` `75/75`, `sync-server` Vitest `2/2` `31/31`, Playwright `46/46`).
+- **`dfa89d7`** (`28b2f0b4-78d5-4f3c-8667-ea449b2b5eca`): fixed Cloudflare Pages `308 /index.html -> /` service-worker install failure by fetching canonical `./`, added transient retry for critical precache assets, retained legacy pre-meta cache on first upgrade, and added `reg.update()` before guarded/manual reloads (root Vitest `9/9` `75/75`, `sync-server` Vitest `2/2` `31/31`, Playwright `48/48`).
+
+*Not yet tested:* Real-device Desktop Firefox, physical Android Chrome, and physical iOS Safari/WebKit live HTTPS v2 validation.
 
 ---
 
-## 12. Database Migration Requirements
+## 12. Database Migration Status
 
-- **`sync-server/migrations/0001_init.sql`:** Already applied on remote D1 (`imthereader-sync-relay`, ID `987dfedf-70b3-44f5-a69a-44bfbc7ab76b`).
-- **`sync-server/migrations/0002_epoch_idempotency.sql`:** **Pending remotely** (confirmed via read-only `wrangler d1 migrations list --remote`).
-  - Contains only two additive nullable `ALTER TABLE groups ADD COLUMN ... TEXT;` statements (`last_epoch_device_id`, `last_epoch_token`).
-  - No foreign keys, no table rebuild, safe for existing rows and backward-compatible with v1 Worker queries.
-  - **Must be applied remotely BEFORE deploying the updated Worker.**
+- **`sync-server/migrations/0001_init.sql`:** **Applied remotely** on D1 `imthereader-sync-relay` (`987dfedf-70b3-44f5-a69a-44bfbc7ab76b`).
+- **`sync-server/migrations/0002_epoch_idempotency.sql`:** **Applied remotely** during the `46ed187` cutover (verified `No migrations to apply!`, `0` FK violations, unchanged row counts).
+  - Pre-0002 remote D1 backup recorded as `imthereader-sync-relay-pre-0002-20261225T0839Z.sql` (SHA-256 `2396F19B4C8DCB2BA4A61E7B7CFD372E81ABB483D8AB5644A3A08E8A36861671`).
+  - Contains only two additive nullable `ALTER TABLE groups ADD COLUMN ... TEXT;` statements (`last_epoch_device_id`, `last_epoch_token`), with no foreign keys and full backward compatibility with v1 queries.
 - `sync-server/test/d1SqliteAdapter.ts` applies all `migrations/*.sql` files in sorted order.
 - IndexedDB (`DB_VERSION = 2`) requires no migration.
 
 ---
 
-## 13. Known Limitations & Deferred Findings
+## 13. Known Limitations, Phases 3B–3C-2 Local Work & Deferred Findings
 
+- **Phase 3B (local, unreleased):**
+  - **L16:** `resolveConflict()` refactored to execute its conflict read, book/highlight update, `syncOutbox` enqueue (preserving `isConflictResolution: true`), and `resolved: true` write inside one atomic IndexedDB transaction (`runAtomicConflictResolutionTransaction()`), with zero `DB_VERSION` change.
+  - **N2:** `refreshDevicePresence()` rejects future `lastSeenAt` timestamps beyond `now + 5 minutes`, preserving monotonic updates and pinned-device checks.
+  - **N5:** Updated `RELEASE_NOTES.md` and `sync-server/README.md`. *(Phase 3C-1 superseded the earlier Phase 3B pairing-secret fallback documentation: `PAIRING_LOOKUP_SECRET` is now mandatory in every environment, and `RATE_LIMIT_SALT` is never used as a fallback.)*
+  - **N1 (prep only):** Designated Cloudflare Pages (`https://imthereader.pages.dev`) as the official production host and documented Vercel retirement; Worker `sync-server/wrangler.jsonc` `ALLOWED_ORIGINS` is **not** changed yet.
+- **Phase 3C-1 / 3C-2 (local, unreleased):**
+  - **Phase 3C-1:** Removed `RATE_LIMIT_SALT` fallback from `derivePairingStorageLookupId()`; `PAIRING_LOOKUP_SECRET` (≥ 16 trimmed chars) is mandatory in every environment.
+  - **L11:** Removed unused `encDeviceInfoB` from client transport types, status response, and server validation; non-null `encDeviceInfoB` on `POST /v1/pair/claim` is rejected with `400 invalid_device_info` while keeping the nullable `enc_device_info` column untouched in `0001_init.sql`.
+  - **N4:** Guarded `devices.key_epoch_hint` updates before conditional `groups.current_key_epoch` bumps inside atomic batches in `handleRevokeDevice()` (and returned actual D1 `current_key_epoch` when a conditional update loses a race).
+  - **N3 (kept disabled):** Left `observability.enabled: false` in `sync-server/wrangler.jsonc` pending explicit `invocation_logs: false` live-tail privacy verification (see `sync-server/README.md`).
 - **M2 (partial, deferred):** `syncKey` remains `extractable: true` (required by Web Crypto export/wrap during pairing and rotation). `previousSyncKeys` retention is bounded (`<= 5`, `<= 30d`).
-- **M5 (partial, deferred):** 5-attempt pairing lockout and `pair_init_new` limit (`10 / 10 min`) remain unchanged by design alongside the new `pair_init_existing` limit (`20 / 10 min`) and atomic slot cap.
+- **M5 (partial, deferred):** 5-attempt pairing lockout and `pair_init_new` limit (`10 / 10 min`) remain unchanged by design alongside the `pair_init_existing` limit (`20 / 10 min`) and atomic slot cap.
 - **M6 (partial, deferred):** Server 90-day cleanup and client 60-day `syncAppliedOps` pruning are active; `syncTombstones` retention and a "Delete Sync Group" endpoint remain deferred.
 - **F10 (Low, deferred):** Single-use `/v1/pair/:pairingId/result` row deletion retained instead of adding a `consumed_at` D1 migration.
 - **F12 (Info, deferred):** `0.047%` SAS modulo bias and fail-safe `/reveal` lost-response retry left unchanged for v2 parity.
-- **L1 (deferred enforcement):** CSP stays report-only pending cross-browser validation, Vercel parity, and custom-relay `connect-src` decision.
-- **L2–L4, L11, L12, L14–L16 (deferred):** Tracked outside this release.
+- **L1 (deferred enforcement):** CSP stays report-only pending cross-browser validation and custom-relay `connect-src` decision.
+- **L2–L4, L12, L14–L15 (deferred):** Tracked outside Phases 3B–3C-2.
 - **Device revocation boundary:** Revoking a device blocks API access immediately (`403 device_revoked`), drops pending deliveries, and rotates the group key epoch; data already decrypted locally on that device before revocation cannot be remotely erased.
 
 ---
 
-## 14. Release Roadmap & Remaining Production Prerequisites
+## 14. Release Roadmap & Remaining Actions
 
 ### Roadmap Status
-- **Phase 2A — H1:** Secure key rotation — **Completed.**
-- **Phase 2B — H2:** Device pairing and SAS hardening — **Completed.**
-- **Phase 2C — M1, M3, M4:** Protocol validation — **Completed.**
-- **Phase 2D — M7, M8, M9:** Backend hardening — **Completed.**
-- **Phase 2E — M10, M11:** Device recovery and key rotation — **Completed.**
-- **Phase 2F:** Remaining security improvements — **Completed with documented deferrals.**
-- **Phase 2G:** Full regression testing and production readiness — **Audit completed; operational cutover pending.**
-- **Remediation additions:** G-1 concurrent dual-revocation fix, L1 CSP report-only (`public/_headers`), and L-new `advanceEpoch` lost-response recovery — **Completed in working tree.**
+- **Phase 2A — H1:** Secure key rotation — **Completed & deployed.**
+- **Phase 2B — H2:** Device pairing and SAS hardening — **Completed & deployed.**
+- **Phase 2C — M1, M3, M4:** Protocol validation — **Completed & deployed.**
+- **Phase 2D — M7, M8, M9:** Backend hardening — **Completed & deployed.**
+- **Phase 2E — M10, M11:** Device recovery and key rotation — **Completed & deployed.**
+- **Phase 2F:** Remaining security improvements — **Completed & deployed (with documented deferrals).**
+- **Phase 2G:** Full regression testing, production cutover (`46ed187`), and frontend stability releases (`10571e1`, `dfa89d7`) — **Deployed.**
+- **Phase 3A:** Final security gap review — **Completed (read-only).**
+- **Phase 3B:** Targeted hardening (`L16`, `N2`, `N5`, `N1` prep) — **Locally implemented, unreleased.**
+- **Phase 3C-1:** Mandatory dedicated `PAIRING_LOOKUP_SECRET` enforcement (no `RATE_LIMIT_SALT` fallback) — **Locally implemented, unreleased.**
+- **Phase 3C-2:** Remaining Worker hardening (`L11`, `N4`, `N3` kept disabled) — **Locally implemented, unreleased.**
 
-### Remaining Production Prerequisites (Not Yet Completed)
-1. Commit and push the reviewed release (`main`).
-2. Back up production D1 (`imthereader-sync-relay` export / Time Travel bookmark) and record the live v1 Worker version ID.
-3. Apply migration `0002_epoch_idempotency.sql` remotely (`npx wrangler d1 migrations apply imthereader-sync-relay --remote`).
-4. Configure a distinct `PAIRING_LOOKUP_SECRET` (≥ 32 CSPRNG bytes) via `npx wrangler secret put PAIRING_LOOKUP_SECRET` and verify via `npx wrangler secret list` (currently only `RATE_LIMIT_SALT` is configured).
-5. Verify Cloudflare Pages (and Vercel, if kept active) production environment variable `VITE_SYNC_SERVER_URL=https://imthereader-sync-relay.aayansayyad168.workers.dev`.
-6. Deploy the updated Worker and Cloudflare Pages frontend in a coordinated cutover (v2 rejects v1 pairing clients).
-7. Verify `GET /v1/health` returns `{"ok":true,"apiVersion":1,"pairingProtocolVersion":2}`, CORS preflights for approved vs. unapproved origins, and `Content-Security-Policy-Report-Only` header delivery on Pages.
-8. Test existing v1-paired device sync and fresh v2 two-device pairing (plus revocation/recovery).
-9. Complete manual testing on Desktop Firefox, Android Chrome, and iOS Safari/WebKit.
-10. Keep CSP strictly report-only until browser validation, Vercel parity, and custom-relay decisions are complete.
+### Completed Cutover Steps (`46ed187`)
+1. Released `46ed187` to `main` and pushed to `origin/main`.
+2. Exported and checksum-verified remote D1 backup `imthereader-sync-relay-pre-0002-20261225T0839Z.sql`.
+3. Applied `0002_epoch_idempotency.sql` remotely on `imthereader-sync-relay`.
+4. Configured distinct `PAIRING_LOOKUP_SECRET` (32 CSPRNG bytes) alongside existing `RATE_LIMIT_SALT` (names only verified via `wrangler secret list`).
+5. Deployed Worker version `d5cf3eef-3616-4c68-aa84-364c0c789c75` and verified `GET /v1/health` (`pairingProtocolVersion: 2`), CORS, `401` unauth, `400` v1 downgrade, and `400` malformed UTF-8.
+6. Deployed Cloudflare Pages `imthereader` (`9539e1d2-d226-49ab-85d8-a8fa217c2405`, followed by `10571e1` → `84cb5d8c-ce98-4a95-9fc4-243dbe500b85` and `dfa89d7` → `28b2f0b4-78d5-4f3c-8667-ea449b2b5eca`).
+
+### Remaining Manual / Future Operational Items
+1. Complete manual live testing on Desktop Firefox, physical Android Chrome, and physical iOS Safari/WebKit against `https://imthereader.pages.dev` (including confirming live `Content-Security-Policy-Report-Only` headers and absence of enforcing `Content-Security-Policy`).
+2. **Future Worker config change (not executed in Phase 3B):** Remove `https://imthereader.vercel.app` from `sync-server/wrangler.jsonc` `ALLOWED_ORIGINS` so only `https://imthereader.pages.dev` is allowed, then redeploy the Worker and disconnect/retire the Vercel project.
+3. Decide whether custom self-hosted relay URLs must be permitted in `connect-src` before promoting CSP from report-only to enforce mode (`L1`).
+4. Review and release the locally implemented Phase 3B, Phase 3C-1, and Phase 3C-2 changes once verified.
 
 ---
 
@@ -193,4 +216,5 @@ Executed against the current working tree (all exited `0`):
 - **D1 migration `0002`:** Nullable columns `last_epoch_device_id` and `last_epoch_token` are ignored by the v1 Worker. Do **not** drop columns during an emergency rollback; leave the schema additive and roll back compute only.
 - **Worker + Frontend pairing coupling:** Rolling back the Worker to v1 while Pages serves the v2 frontend breaks **new pairing** and L-new `rotationToken` replay. Roll back Worker and Pages **together** if reverting Pairing Protocol v2.
 - **`PAIRING_LOOKUP_SECRET` changes:** Adding or rotating `PAIRING_LOOKUP_SECRET` only invalidates in-flight 5-minute pairing codes; existing paired devices and sync groups are unaffected.
+- **Rollback references:** Prior v1 Worker version ID `5c7d62b2-02f5-4b9e-bce3-22e35a6957e9`; pre-0002 remote D1 backup `imthereader-sync-relay-pre-0002-20261225T0839Z.sql` (SHA-256 `2396F19B4C8DCB2BA4A61E7B7CFD372E81ABB483D8AB5644A3A08E8A36861671`).
 - **Client data preservation:** Local IndexedDB (`DB_VERSION = 2`) books, notes, highlights, bookmarks, and reading progress remain intact across rollbacks, revocations, and `re_pair_required` states.

@@ -1,7 +1,6 @@
 import {
   MAX_ACK_IDS,
   MAX_BATCH_PACKETS,
-  MAX_ENC_DEVICE_INFO_CHARS,
   MAX_PACKET_AAD_CHARS,
   MAX_PACKET_CIPHERTEXT_BYTES,
   MAX_PACKET_IV_BYTES,
@@ -97,16 +96,14 @@ export function clampPairTtlMs(value: unknown): number {
   return Math.min(PAIR_CODE_TTL_MS, Math.max(PAIR_CODE_MIN_TTL_MS, Math.floor(value)));
 }
 
-export function validateEncDeviceInfo(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'string' || value.length > MAX_ENC_DEVICE_INFO_CHARS) {
+export function rejectUnsupportedEncDeviceInfo(value: unknown): void {
+  if (value !== undefined && value !== null) {
     throw new ApiError(
       400,
       'invalid_device_info',
-      `encDeviceInfoB must be a string up to ${MAX_ENC_DEVICE_INFO_CHARS} characters.`
+      'encDeviceInfoB is not accepted; device metadata is exchanged inside encrypted device_meta packets.'
     );
   }
-  return value;
 }
 
 export function assertSha256Hex(value: unknown, fieldName: string): string {

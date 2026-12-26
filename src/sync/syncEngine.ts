@@ -99,6 +99,7 @@ const MAX_PULL_PAGES_PER_CYCLE = 20;
 const MAX_RETAINED_PREVIOUS_SYNC_KEYS = 5;
 const APPLIED_OPS_PRUNE_AGE_MS = SYNC_RETENTION_TTL_MS * 2; // 60d (2x relay 30d packet TTL)
 const APPLIED_OPS_PRUNE_BATCH = 200;
+const MAX_FUTURE_LAST_SEEN_SKEW_MS = 5 * 60_000; // 5m (matches relay clock-skew window)
 const textEncoder = new TextEncoder();
 
 export interface PendingInitiatorPairing {
@@ -2079,7 +2080,8 @@ export class SyncEngine {
           typeof remote.deviceId !== 'string' ||
           typeof remote.lastSeenAt !== 'number' ||
           !Number.isFinite(remote.lastSeenAt) ||
-          remote.lastSeenAt <= 0
+          remote.lastSeenAt <= 0 ||
+          remote.lastSeenAt > now + MAX_FUTURE_LAST_SEEN_SKEW_MS
         ) {
           continue;
         }
@@ -2117,50 +2119,37 @@ export class SyncEngine {
     choice: 'keep_local' | 'use_remote' | 'merged',
     mergedText?: string
   ): Promise<void> {
-    const conflicts = await this.#store.getConflicts();
-    const conflict = conflicts.find((c) => c.conflictId === conflictId);
-    if (!conflict) return;
-
-    const chosenText =
-      choice === 'keep_local'
-        ? conflict.localText
-        : choice === 'use_remote'
-          ? conflict.remoteText
-          : mergedText ?? conflict.localText;
-
-    const snapshot = await this.#store.getLibrarySnapshot();
-    if (conflict.entityType === 'book_notes') {
-      const book = snapshot.books.find(
-        (b) => b.contentSha256?.toLowerCase() === conflict.bookSha256.toLowerCase()
-      );
-      if (book) {
-        await this.#store.runAtomicRemoteTx([], async (_snap, writes) => {
-          await writes.putBook({ ...book, personalNotes: chosenText });
-        });
-        const op = createBookNotesSyncOp(book, chosenText);
-        if (op) {
-          op.data = { ...op.data, isConflictResolution: true };
-          await this.#store.enqueueLocalOps([op], this.#now());
+    const resolved = await this.#store.resolveConflictAtomically({
+      conflictId,
+      now: this.#now(),
+      chooseText: (conflict) =>
+        choice === 'keep_local'
+          ? conflict.localText
+          : choice === 'use_remote'
+            ? conflict.remoteText
+            : mergedText ?? conflict.localText,
+      buildOp: ({ conflict, chosenText, book, updatedHighlight }) => {
+        if (conflict.entityType === 'book_notes' && book) {
+          const op = createBookNotesSyncOp(book, chosenText);
+          if (op) {
+            op.data = { ...op.data, isConflictResolution: true };
+            return op;
+          }
+          return null;
         }
-      }
-    } else if (conflict.entityType === 'highlight_note') {
-      const hlId = conflict.entityKey.replace(/^highlight_note:/, '');
-      const hl = snapshot.highlights.find((h) => h.id === hlId);
-      const book = hl ? snapshot.books.find((b) => b.id === hl.bookId) : undefined;
-      if (hl) {
-        const updated: Highlight = { ...hl, note: chosenText, updatedAt: this.#now() };
-        await this.#store.runAtomicRemoteTx([], async (_snap, writes) => {
-          await writes.putHighlight(updated);
-        });
-        const op = createHighlightUpsertSyncOp(updated, book);
-        if (op) {
-          op.data = { ...op.data, isConflictResolution: true };
-          await this.#store.enqueueLocalOps([op], this.#now());
+        if (conflict.entityType === 'highlight_note' && updatedHighlight) {
+          const op = createHighlightUpsertSyncOp(updatedHighlight, book);
+          if (op) {
+            op.data = { ...op.data, isConflictResolution: true };
+            return op;
+          }
+          return null;
         }
-      }
-    }
+        return null;
+      },
+    });
+    if (!resolved) return;
 
-    await this.#store.putConflict({ ...conflict, resolved: true });
     await this.#onRemoteLibraryChanged();
     await this.#emitStatus();
   }

@@ -38,7 +38,7 @@ Verified against official Cloudflare documentation (`developers.cloudflare.com`)
 | `ALLOWED_ORIGINS` | Plain var | Yes | Comma-separated **exact** HTTPS origins allowed by CORS (never `*` in production) |
 | `ALLOW_INSECURE_HTTP` | Plain var | Local only | Must be unset or `"false"` in production; honored **only** when `ENVIRONMENT` is `"development"` or `"test"` |
 | `RATE_LIMIT_SALT` | **Secret** | Yes (prod) | Random ≥ 16-char secret (32 random bytes / 64 hex recommended) used to HMAC-hash client IPs before storing rate-limit buckets. Fails closed (`500`) if missing or `< 16` chars outside `"development"`/`"test"`. |
-| `PAIRING_LOOKUP_SECRET` | **Secret** | Recommended (prod) | Dedicated random ≥ 16-char secret (32 random bytes / 64 hex recommended) for server-side HMAC derivation of `pairings.lookup_id`. **If configured (non-empty) and `< 16` chars, the Worker fails closed (`500`) — never silently falls back to `RATE_LIMIT_SALT`.** When omitted/empty, falls back to the validated `RATE_LIMIT_SALT` with strict domain separation. |
+| `PAIRING_LOOKUP_SECRET` | **Secret** | **Yes (all environments)** | Dedicated random ≥ 16-char secret (32 random bytes / 64 hex recommended) for server-side HMAC derivation of `pairings.lookup_id`. **Required in every environment, including local development and tests.** Missing, empty, whitespace-only, or `< 16`-char values fail closed with `500 server_misconfigured`. `RATE_LIMIT_SALT` is never used for pairing lookup derivation. |
 
 **Never commit secrets or `.dev.vars`.** Only `.dev.vars.example` belongs in Git.
 
@@ -124,7 +124,7 @@ Requires Node.js and a Cloudflare account (Free tier works).
    ```
 
 8. **Local Wrangler dev testing:**
-   Copy `.dev.vars.example` to `.dev.vars`, fill a local random `RATE_LIMIT_SALT`, run:
+   Copy `.dev.vars.example` to `.dev.vars` and fill **both** a local random `RATE_LIMIT_SALT` and a distinct local random `PAIRING_LOOKUP_SECRET` (each ≥ 16 characters; 32 random bytes / 64 hex recommended). Local development and tests must provide their own dedicated `PAIRING_LOOKUP_SECRET` — missing, empty, whitespace-only, or `< 16`-char values fail closed with `500 server_misconfigured` in every environment. Then run:
    ```bash
    npx wrangler d1 migrations apply imthereader-sync-relay --local
    npx wrangler dev
@@ -133,7 +133,18 @@ Requires Node.js and a Cloudflare account (Free tier works).
 ## Security & Operational Notes
 
 - **Zero raw IPs persisted:** `CF-Connecting-IP` is passed through `HMAC-SHA-256(RATE_LIMIT_SALT, bucket:ip)` before touching D1.
-- **No sensitive logs:** Only `{ route, status, error }` JSON warnings are logged on errors — never bodies, ciphertexts, device IDs, lookup IDs, nonces, or IPs.
+- **No sensitive logs & observability policy (`N3`):** Only `{ route, status, error }` JSON warnings are logged on errors — never bodies, ciphertexts, device IDs, lookup IDs, nonces, or IPs. `observability.enabled` remains `false` in `wrangler.jsonc` because Cloudflare's default `invocation_logs: true` records request URLs (which contain path IDs on `/v1/pair/:id/*` and `/v1/devices/:id/revoke`) and only auto-redacts header names matching `cookie`/`set-cookie`/`auth`/`jwt`/`key`/`secret`/`token` (leaving `X-Sync-Device-Id`, `X-Sync-Timestamp`, `X-Sync-Nonce`, `X-Sync-Signature`, and routing headers outside that pattern). If observability is enabled later, start with `"invocation_logs": false` and verify actual output via `wrangler tail` on a non-production Worker before enabling in production:
+  ```jsonc
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1,
+      "persist": true
+    }
+  }
+  ```
 - **Device revocation limitation:** Revoking a device blocks API access immediately (`403 device_revoked`), drops pending deliveries, and coordinates `keyEpoch` rotation; data already decrypted locally on the revoked device before revocation cannot be remotely erased.
 - **Key loss:** If all paired devices are lost simultaneously, encrypted packets on the relay are unrecoverable by design. Users should continue exporting offline **Metadata Backup & Restore** files.
 - **Quota exhaustion:** Exceeding Cloudflare Free tier limits temporarily pauses sync (`429`/`503`); local reading in ImTheReader remains unaffected.

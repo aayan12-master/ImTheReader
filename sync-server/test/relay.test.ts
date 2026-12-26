@@ -182,7 +182,6 @@ async function pairTwoDevices(params: {
       lookupId,
       commitB,
       pubSignB: params.joiner.keys.signPublicJwk,
-      encDeviceInfoB: 'opaque-encrypted-device-info',
     },
   });
   expect(claimRes.status).toBe(200);
@@ -461,6 +460,7 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
       ENVIRONMENT: 'production',
       ALLOWED_ORIGINS: ORIGIN,
       RATE_LIMIT_SALT: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      PAIRING_LOOKUP_SECRET: '99887766554433221100aabbccddeeff99887766554433221100aabbccddeeff',
     };
   });
 
@@ -537,7 +537,7 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
     );
     expect(badCt.status).toBe(415);
 
-    // Production without RATE_LIMIT_SALT (or PAIRING_LOOKUP_SECRET) must fail closed
+    // Missing RATE_LIMIT_SALT (production) and mandatory PAIRING_LOOKUP_SECRET (every environment) must fail closed
     const devA = await makeDevice('a');
     const noSaltEnv: Env = { ...env, RATE_LIMIT_SALT: '', PAIRING_LOOKUP_SECRET: '' };
     const noSaltRes = await signedFetch({
@@ -1929,7 +1929,7 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
     });
     expect(badLookup.status).toBe(400);
 
-    // 3. Dedicated PAIRING_LOOKUP_SECRET produces a distinct storage lookup_id from RATE_LIMIT_SALT
+    // 3. Dedicated PAIRING_LOOKUP_SECRET derives keyed storage lookup_id; distinct secrets isolate slots
     const altEnv: Env = { ...env, PAIRING_LOOKUP_SECRET: 'fedcba9876543210'.repeat(4) };
     const initDefault = await signedFetch({
       env,
@@ -1968,7 +1968,7 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
     });
     expect(initAlt.status).toBe(201);
     const { pairingId: pAlt } = (await initAlt.json()) as { pairingId: string };
-    // Claiming pAlt via env without PAIRING_LOOKUP_SECRET cannot find it (distinct HMAC key)
+    // Claiming pAlt with a different PAIRING_LOOKUP_SECRET cannot find it (distinct HMAC key)
     const crossSecretClaim = await signedFetch({
       env,
       device: devB,
@@ -3594,18 +3594,29 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
       pubSignA: devA.keys.signPublicJwk,
     };
 
-    // F2: short non-empty PAIRING_LOOKUP_SECRET must fail closed even when RATE_LIMIT_SALT is valid
-    for (const shortSecret of ['short', '123456789012345', '   abc   ']) {
-      const res = await signedFetch({
-        env: { ...env, PAIRING_LOOKUP_SECRET: shortSecret },
-        device: devA,
-        method: 'POST',
-        path: '/v1/pair/init',
-        nowMs: baseNow,
-        body: baseBody,
-      });
-      expect(res.status, shortSecret).toBe(500);
-      expect(((await res.json()) as { error: string }).error).toBe('server_misconfigured');
+    // Phase 3C-1 (F2): missing, empty, whitespace-only, or too-short PAIRING_LOOKUP_SECRET
+    // must fail closed with 500 server_misconfigured in EVERY environment — even when RATE_LIMIT_SALT is valid.
+    for (const envName of ['production', 'development', 'test'] as const) {
+      for (const badSecret of [
+        undefined,
+        '',
+        '   ',
+        ' '.repeat(24),
+        'short',
+        '123456789012345',
+        '   abc   ',
+      ]) {
+        const res = await signedFetch({
+          env: { ...env, ENVIRONMENT: envName, PAIRING_LOOKUP_SECRET: badSecret },
+          device: devA,
+          method: 'POST',
+          path: '/v1/pair/init',
+          nowMs: baseNow,
+          body: baseBody,
+        });
+        expect(res.status, `${envName}:${String(badSecret)}`).toBe(500);
+        expect(((await res.json()) as { error: string }).error).toBe('server_misconfigured');
+      }
     }
 
     // F3: missing, empty, or misspelled ENVIRONMENT without valid RATE_LIMIT_SALT must fail closed
@@ -3647,15 +3658,27 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
       .prepare('SELECT lookup_id FROM pairings WHERE group_id = ?')
       .get('grp-f2f3-01') as { lookup_id: string };
 
-    // Valid dedicated PAIRING_LOOKUP_SECRET produces distinct HMAC from RATE_LIMIT_SALT-only fallback
+    // Valid dedicated PAIRING_LOOKUP_SECRET produces a deterministic HMAC independent of RATE_LIMIT_SALT.
     const devB = await makeDevice('f2-b');
     const codeB = generatePairingCode();
     const lookupB = await computePairingLookupId(codeB);
+    const { derivePairingStorageLookupId } = await import('../src/auth.ts');
     const dedicatedEnv: Env = {
       ...env,
       PAIRING_LOOKUP_SECRET: 'dedicated-secret-0123456789abcdef0123456789abcdef',
     };
-    const rFallback = await signedFetch({
+    const rotatedSaltEnv: Env = {
+      ...dedicatedEnv,
+      RATE_LIMIT_SALT: 'completely-different-rate-limit-salt-9876543210abcdef',
+    };
+    expect(await derivePairingStorageLookupId(lookupB, dedicatedEnv)).toBe(
+      await derivePairingStorageLookupId(lookupB, rotatedSaltEnv)
+    );
+    expect(await derivePairingStorageLookupId(lookupB, dedicatedEnv)).not.toBe(
+      await derivePairingStorageLookupId(lookupB, env)
+    );
+
+    const rBase = await signedFetch({
       env,
       device: devB,
       method: 'POST',
@@ -3670,11 +3693,11 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
         pubSignA: devB.keys.signPublicJwk,
       },
     });
-    expect(rFallback.status).toBe(201);
-    const rowFallback = harness.raw
+    expect(rBase.status).toBe(201);
+    const rowBase = harness.raw
       .prepare('SELECT lookup_id FROM pairings WHERE group_id = ?')
       .get('grp-f2f3-02') as { lookup_id: string };
-    expect(rowFallback.lookup_id).not.toBe(devStored.lookup_id);
+    expect(rowBase.lookup_id).not.toBe(devStored.lookup_id);
 
     const devC = await makeDevice('f2-c');
     const rDedicated = await signedFetch({
@@ -3696,7 +3719,25 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
     const rowDedicated = harness.raw
       .prepare('SELECT lookup_id FROM pairings WHERE group_id = ?')
       .get('grp-f2f3-03') as { lookup_id: string };
-    expect(rowDedicated.lookup_id).not.toBe(rowFallback.lookup_id);
+    expect(rowDedicated.lookup_id).not.toBe(rowBase.lookup_id);
+
+    // Changing RATE_LIMIT_SALT does not prevent claiming a slot created with the same PAIRING_LOOKUP_SECRET.
+    const devClaim = await makeDevice('f2-claim');
+    const claimWithRotatedSalt = await signedFetch({
+      env: rotatedSaltEnv,
+      device: devClaim,
+      method: 'POST',
+      path: '/v1/pair/claim',
+      nowMs: baseNow + 250,
+      ip: '203.0.113.21',
+      body: {
+        v: PAIRING_PROTOCOL_VERSION,
+        lookupId: lookupB,
+        commitB: 'd'.repeat(64),
+        pubSignB: devClaim.keys.signPublicJwk,
+      },
+    });
+    expect(claimWithRotatedSalt.status).toBe(200);
 
     // F12: Member nonce scope prefixed with `member:` prevents overlap with `init:` namespace
     const trickyDevice: TestDevice = {
@@ -4192,5 +4233,297 @@ describe('ImTheReader Sync Relay (Cloudflare Workers + D1)', () => {
       body: { newKeyEpoch: 3, rotationToken: tokA1 },
     });
     expect(afterRevokeNullTok.status).toBe(409);
+  });
+
+  it('L11: rejects unused encDeviceInfoB on claim, leaves DB column NULL, and omits it from status', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const devA = await makeDevice('l11-a');
+    const devB = await makeDevice('l11-b');
+    const code = generatePairingCode();
+    const lookupId = await computePairingLookupId(code);
+    const groupId = 'grp-l11-01';
+
+    const initRes = await signedFetch({
+      env,
+      device: devA,
+      method: 'POST',
+      path: '/v1/pair/init',
+      nowMs: baseNow,
+      body: {
+        v: PAIRING_PROTOCOL_VERSION,
+        lookupId,
+        groupId,
+        commitA: 'a'.repeat(64),
+        pubSignA: devA.keys.signPublicJwk,
+      },
+    });
+    expect(initRes.status).toBe(201);
+    const { pairingId } = (await initRes.json()) as { pairingId: string };
+
+    for (const badInfo of ['opaque-encrypted-device-info', '', 'x'.repeat(4097), { name: 'Phone' }, 123]) {
+      const claimRes = await signedFetch({
+        env,
+        device: devB,
+        method: 'POST',
+        path: '/v1/pair/claim',
+        nowMs: baseNow + 100,
+        ip: '203.0.113.71',
+        body: {
+          v: PAIRING_PROTOCOL_VERSION,
+          lookupId,
+          commitB: 'b'.repeat(64),
+          pubSignB: devB.keys.signPublicJwk,
+          encDeviceInfoB: badInfo,
+        },
+      });
+      expect(claimRes.status, JSON.stringify(badInfo)).toBe(400);
+      expect(((await claimRes.json()) as { error: string }).error).toBe('invalid_device_info');
+    }
+
+    // Slot remains waiting after rejected requests
+    const rowBefore = harness.raw
+      .prepare('SELECT status, enc_device_info FROM pairings WHERE pairing_id = ?')
+      .get(pairingId) as { status: string; enc_device_info: string | null };
+    expect(rowBefore).toEqual({ status: 'waiting', enc_device_info: null });
+
+    // Omitting encDeviceInfoB (or sending null) succeeds and keeps enc_device_info NULL
+    const okClaim = await signedFetch({
+      env,
+      device: devB,
+      method: 'POST',
+      path: '/v1/pair/claim',
+      nowMs: baseNow + 200,
+      ip: '203.0.113.72',
+      body: {
+        v: PAIRING_PROTOCOL_VERSION,
+        lookupId,
+        commitB: 'b'.repeat(64),
+        pubSignB: devB.keys.signPublicJwk,
+        encDeviceInfoB: null,
+      },
+    });
+    expect(okClaim.status).toBe(200);
+
+    const rowAfter = harness.raw
+      .prepare('SELECT status, enc_device_info FROM pairings WHERE pairing_id = ?')
+      .get(pairingId) as { status: string; enc_device_info: string | null };
+    expect(rowAfter).toEqual({ status: 'claimed', enc_device_info: null });
+
+    const statusRes = await signedFetch({
+      env,
+      device: devA,
+      method: 'GET',
+      path: `/v1/pair/${pairingId}/status`,
+      nowMs: baseNow + 300,
+    });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as Record<string, unknown>;
+    expect('encDeviceInfoB' in statusJson).toBe(false);
+  });
+
+  it('N4: updates devices.key_epoch_hint only when conditional group epoch bump succeeds under concurrent revoke races', async () => {
+    const devA = await makeDevice('n4-a');
+    const devB = await makeDevice('n4-b');
+    const devC = await makeDevice('n4-c');
+    const groupId = 'grp-n4-01';
+    const syncKey = await generateSyncGroupKey();
+    await pairTwoDevices({ env, initiator: devA, joiner: devB, groupId, syncKey, keyEpoch: 1, nowMs: baseNow });
+    await pairTwoDevices({ env, initiator: devA, joiner: devC, groupId, syncKey, keyEpoch: 1, nowMs: baseNow + 10_000 });
+
+    // Helper: simulate a rival advancing groups.current_key_epoch from 1 -> 2 right before env.DB.batch()
+    const makeRacingEnv = (rivalDeviceId: string, rivalToken: string): Env => {
+      let raced = false;
+      return {
+        ...env,
+        DB: {
+          ...env.DB,
+          prepare: (q) => env.DB.prepare(q),
+          exec: (q) => env.DB.exec(q),
+          batch: async (stmts) => {
+            if (!raced) {
+              raced = true;
+              harness.raw
+                .prepare(
+                  'UPDATE groups SET current_key_epoch = 2, updated_at = ?, last_epoch_device_id = ?, last_epoch_token = ? WHERE group_id = ? AND current_key_epoch = 1'
+                )
+                .run(baseNow + 19_999, rivalDeviceId, rivalToken, groupId);
+            }
+            return env.DB.batch(stmts);
+          },
+        },
+      };
+    };
+
+    // 1. Losing concurrent revoke on unrevoked target B:
+    //    B is revoked, groups stays at rival's epoch 2 + rival token, A's key_epoch_hint stays 1, response reports real epoch 2.
+    const rivalToken = 'a'.repeat(64);
+    const racingEnv = makeRacingEnv(devC.deviceId, rivalToken);
+    const loseRevoke = await signedFetch({
+      env: racingEnv,
+      device: devA,
+      method: 'POST',
+      path: `/v1/devices/${devB.deviceId}/revoke`,
+      nowMs: baseNow + 20_000,
+      body: { newKeyEpoch: 2 },
+    });
+    expect(loseRevoke.status).toBe(200);
+    expect(await loseRevoke.json()).toMatchObject({
+      revoked: true,
+      alreadyRevoked: false,
+      targetDeviceId: devB.deviceId,
+      currentKeyEpoch: 2,
+    });
+    expect(
+      harness.raw.prepare('SELECT key_epoch_hint FROM devices WHERE device_id = ?').get(devA.deviceId)
+    ).toEqual({ key_epoch_hint: 1 });
+    expect(
+      harness.raw
+        .prepare('SELECT current_key_epoch, last_epoch_device_id, last_epoch_token FROM groups WHERE group_id = ?')
+        .get(groupId)
+    ).toEqual({
+      current_key_epoch: 2,
+      last_epoch_device_id: devC.deviceId,
+      last_epoch_token: rivalToken,
+    });
+    expect(
+      harness.raw.prepare('SELECT revoked_at FROM devices WHERE device_id = ?').get(devB.deviceId)
+    ).toEqual({ revoked_at: baseNow + 20_000 });
+
+    // 2. Losing concurrent revoke on already-revoked target B with newKeyEpoch: 3 (rival bumps 2 -> 3 first):
+    //    A's key_epoch_hint stays 1, rival's epoch 3 metadata stays intact, response returns 3.
+    const rivalToken3 = 'b'.repeat(64);
+    const racingAlreadyEnv: Env = {
+      ...env,
+      DB: {
+        ...env.DB,
+        prepare: (q) => env.DB.prepare(q),
+        exec: (q) => env.DB.exec(q),
+        batch: async (stmts) => {
+          harness.raw
+            .prepare(
+              'UPDATE groups SET current_key_epoch = 3, updated_at = ?, last_epoch_device_id = ?, last_epoch_token = ? WHERE group_id = ? AND current_key_epoch = 2'
+            )
+            .run(baseNow + 29_999, devC.deviceId, rivalToken3, groupId);
+          return env.DB.batch(stmts);
+        },
+      },
+    };
+    const loseAlready = await signedFetch({
+      env: racingAlreadyEnv,
+      device: devA,
+      method: 'POST',
+      path: `/v1/devices/${devB.deviceId}/revoke`,
+      nowMs: baseNow + 30_000,
+      body: { newKeyEpoch: 3 },
+    });
+    expect(loseAlready.status).toBe(200);
+    expect(await loseAlready.json()).toMatchObject({
+      revoked: true,
+      alreadyRevoked: true,
+      targetDeviceId: devB.deviceId,
+      currentKeyEpoch: 3,
+    });
+    expect(
+      harness.raw.prepare('SELECT key_epoch_hint FROM devices WHERE device_id = ?').get(devA.deviceId)
+    ).toEqual({ key_epoch_hint: 1 });
+    expect(
+      harness.raw
+        .prepare('SELECT current_key_epoch, last_epoch_device_id, last_epoch_token FROM groups WHERE group_id = ?')
+        .get(groupId)
+    ).toEqual({
+      current_key_epoch: 3,
+      last_epoch_device_id: devC.deviceId,
+      last_epoch_token: rivalToken3,
+    });
+
+    // 3. Winning revoke with newKeyEpoch: 4 updates both groups.current_key_epoch and caller key_epoch_hint atomically
+    const winAlready = await signedFetch({
+      env,
+      device: devA,
+      method: 'POST',
+      path: `/v1/devices/${devB.deviceId}/revoke`,
+      nowMs: baseNow + 40_000,
+      body: { newKeyEpoch: 4 },
+    });
+    expect(winAlready.status).toBe(200);
+    expect(await winAlready.json()).toMatchObject({
+      revoked: true,
+      alreadyRevoked: true,
+      currentKeyEpoch: 4,
+    });
+    expect(
+      harness.raw.prepare('SELECT key_epoch_hint FROM devices WHERE device_id = ?').get(devA.deviceId)
+    ).toEqual({ key_epoch_hint: 4 });
+    expect(
+      harness.raw
+        .prepare('SELECT current_key_epoch, last_epoch_device_id, last_epoch_token FROM groups WHERE group_id = ?')
+        .get(groupId)
+    ).toEqual({
+      current_key_epoch: 4,
+      last_epoch_device_id: devA.deviceId,
+      last_epoch_token: null,
+    });
+
+    // 4. Winning self-revoke with newKeyEpoch: 5 bumps group epoch to 5 without bumping the revoked caller's hint
+    const selfRevoke = await signedFetch({
+      env,
+      device: devC,
+      method: 'POST',
+      path: `/v1/devices/${devC.deviceId}/revoke`,
+      nowMs: baseNow + 50_000,
+      body: { newKeyEpoch: 5 },
+    });
+    expect(selfRevoke.status).toBe(200);
+    expect(await selfRevoke.json()).toMatchObject({
+      revoked: true,
+      alreadyRevoked: false,
+      currentKeyEpoch: 5,
+    });
+    expect(
+      harness.raw.prepare('SELECT current_key_epoch FROM groups WHERE group_id = ?').get(groupId)
+    ).toEqual({ current_key_epoch: 5 });
+    expect(
+      harness.raw.prepare('SELECT key_epoch_hint, revoked_at FROM devices WHERE device_id = ?').get(devC.deviceId)
+    ).toEqual({ key_epoch_hint: 1, revoked_at: baseNow + 50_000 });
+  });
+
+  it('N4: successful unrevoked-device revocation advances group epoch and caller key_epoch_hint atomically', async () => {
+    const devA = await makeDevice('n4-win-a');
+    const devB = await makeDevice('n4-win-b');
+    const groupId = 'grp-n4-win-01';
+    const syncKey = await generateSyncGroupKey();
+    await pairTwoDevices({ env, initiator: devA, joiner: devB, groupId, syncKey, keyEpoch: 1, nowMs: baseNow });
+
+    const revokeRes = await signedFetch({
+      env,
+      device: devA,
+      method: 'POST',
+      path: `/v1/devices/${devB.deviceId}/revoke`,
+      nowMs: baseNow + 15_000,
+      body: { newKeyEpoch: 2 },
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toMatchObject({
+      revoked: true,
+      alreadyRevoked: false,
+      targetDeviceId: devB.deviceId,
+      revokedAt: baseNow + 15_000,
+      currentKeyEpoch: 2,
+    });
+    expect(
+      harness.raw
+        .prepare('SELECT current_key_epoch, last_epoch_device_id, last_epoch_token FROM groups WHERE group_id = ?')
+        .get(groupId)
+    ).toEqual({
+      current_key_epoch: 2,
+      last_epoch_device_id: devA.deviceId,
+      last_epoch_token: null,
+    });
+    expect(
+      harness.raw.prepare('SELECT key_epoch_hint, revoked_at FROM devices WHERE device_id = ?').get(devA.deviceId)
+    ).toEqual({ key_epoch_hint: 2, revoked_at: null });
+    expect(
+      harness.raw.prepare('SELECT key_epoch_hint, revoked_at FROM devices WHERE device_id = ?').get(devB.deviceId)
+    ).toEqual({ key_epoch_hint: 1, revoked_at: baseNow + 15_000 });
   });
 });

@@ -18,6 +18,7 @@ test.describe('Phase 2E — Two-Profile Sync, Zero-Leak Wire & SW Audit', () => 
       ALLOW_INSECURE_HTTP: 'true',
       ALLOWED_ORIGINS: appOrigin,
       RATE_LIMIT_SALT: 'phase2e-audit-salt-0123456789abcdef0123456789abcdef',
+      PAIRING_LOOKUP_SECRET: 'phase2e-audit-lookup-secret-0123456789abcdef0123456789abcdef',
     };
 
     const capturedPushBodies: string[] = [];

@@ -130,15 +130,44 @@ export async function handleRevokeDevice(
   if (target.revoked_at !== null) {
     let actualEpoch = authDevice.currentKeyEpoch;
     if (newKeyEpoch !== undefined) {
-      const updated = await env.DB.prepare(
-        `UPDATE groups
-         SET current_key_epoch = ?, updated_at = ?, last_epoch_device_id = ?, last_epoch_token = NULL
-         WHERE group_id = ? AND current_key_epoch = ?
-         RETURNING current_key_epoch`
-      )
-        .bind(newKeyEpoch, nowMs, authDevice.deviceId, authDevice.groupId, authDevice.currentKeyEpoch)
-        .first<{ current_key_epoch: number }>();
-      actualEpoch = updated?.current_key_epoch ?? authDevice.currentKeyEpoch;
+      // N4: Guard key_epoch_hint BEFORE bumping groups.current_key_epoch inside one atomic batch
+      // so a losing concurrent update never modifies the caller's hint.
+      const batchRes = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE devices
+           SET key_epoch_hint = ?
+           WHERE device_id = ?
+             AND group_id = ?
+             AND revoked_at IS NULL
+             AND EXISTS (
+               SELECT 1 FROM groups
+               WHERE group_id = ? AND current_key_epoch = ?
+             )`
+        ).bind(
+          newKeyEpoch,
+          authDevice.deviceId,
+          authDevice.groupId,
+          authDevice.groupId,
+          authDevice.currentKeyEpoch
+        ),
+        env.DB.prepare(
+          `UPDATE groups
+           SET current_key_epoch = ?, updated_at = ?, last_epoch_device_id = ?, last_epoch_token = NULL
+           WHERE group_id = ? AND current_key_epoch = ?
+           RETURNING current_key_epoch`
+        ).bind(newKeyEpoch, nowMs, authDevice.deviceId, authDevice.groupId, authDevice.currentKeyEpoch),
+      ]);
+      const updated = batchRes[1]?.results?.[0] as { current_key_epoch: number } | undefined;
+      if (updated) {
+        actualEpoch = updated.current_key_epoch;
+      } else {
+        const currentRow = await env.DB.prepare(
+          'SELECT current_key_epoch FROM groups WHERE group_id = ?'
+        )
+          .bind(authDevice.groupId)
+          .first<{ current_key_epoch: number }>();
+        actualEpoch = currentRow?.current_key_epoch ?? authDevice.currentKeyEpoch;
+      }
     }
     return jsonResponse(
       {
@@ -180,7 +209,32 @@ export async function handleRevokeDevice(
     ).bind(authDevice.groupId, targetDeviceId, targetDeviceId),
   ];
 
+  let epochUpdateIdx: number | null = null;
   if (newKeyEpoch !== undefined) {
+    // N4: Execute the guarded key_epoch_hint update immediately BEFORE the conditional
+    // groups.current_key_epoch bump inside the same atomic batch transaction.
+    // If a rival already advanced the epoch before this batch executes, BOTH statements
+    // match 0 rows (and a self-revoke also skips the hint update via revoked_at IS NULL).
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE devices
+         SET key_epoch_hint = ?
+         WHERE device_id = ?
+           AND group_id = ?
+           AND revoked_at IS NULL
+           AND EXISTS (
+             SELECT 1 FROM groups
+             WHERE group_id = ? AND current_key_epoch = ?
+           )`
+      ).bind(
+        newKeyEpoch,
+        authDevice.deviceId,
+        authDevice.groupId,
+        authDevice.groupId,
+        authDevice.currentKeyEpoch
+      )
+    );
+    epochUpdateIdx = stmts.length;
     stmts.push(
       env.DB.prepare(
         `UPDATE groups
@@ -188,14 +242,17 @@ export async function handleRevokeDevice(
          WHERE group_id = ? AND current_key_epoch = ?`
       ).bind(newKeyEpoch, nowMs, authDevice.deviceId, authDevice.groupId, authDevice.currentKeyEpoch)
     );
-    stmts.push(
-      env.DB.prepare(
-        'UPDATE devices SET key_epoch_hint = ? WHERE device_id = ? AND group_id = ?'
-      ).bind(newKeyEpoch, authDevice.deviceId, authDevice.groupId)
-    );
   }
 
-  await env.DB.batch(stmts);
+  const batchResults = await env.DB.batch(stmts);
+  if (epochUpdateIdx !== null && (batchResults[epochUpdateIdx]?.meta.changes ?? 0) !== 1) {
+    const currentRow = await env.DB.prepare(
+      'SELECT current_key_epoch FROM groups WHERE group_id = ?'
+    )
+      .bind(authDevice.groupId)
+      .first<{ current_key_epoch: number }>();
+    effectiveEpoch = currentRow?.current_key_epoch ?? authDevice.currentKeyEpoch;
+  }
 
   return jsonResponse(
     {

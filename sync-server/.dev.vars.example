@@ -3,8 +3,9 @@
 # Generate strong random secrets with:
 #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 RATE_LIMIT_SALT=replace-with-64-hex-random-secret
-# Optional dedicated HMAC key for D1 pairing lookup IDs (recommended >= 32 bytes).
-# If set (non-empty), MUST be at least 16 characters or the Worker fails closed (500).
+# Required dedicated HMAC key for D1 pairing lookup IDs in EVERY environment
+# (including local dev and tests; recommended >= 32 bytes, distinct from RATE_LIMIT_SALT).
+# Missing, empty, whitespace-only, or < 16 trimmed chars fail closed (500 server_misconfigured).
 PAIRING_LOOKUP_SECRET=replace-with-distinct-64-hex-random-secret
 # Explicit opt-in environment name ("development" or "test" allows dev salt and HTTP).
 # Any other, missing, or misspelled value fails closed without valid secrets/HTTPS.

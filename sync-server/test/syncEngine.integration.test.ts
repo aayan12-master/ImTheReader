@@ -93,6 +93,7 @@ interface FakeDeviceNode {
   settings: AppSettings;
   online: boolean;
   failNextRemoteTx: boolean;
+  failNextResolveStage?: 'domain' | 'outbox' | 'conflict';
   engine: SyncEngine;
   driver: SyncStoreDriver;
   attachPendingOnLocalImport: (book: BookRecord, sentinel: string) => BookRecord;
@@ -322,6 +323,123 @@ function createFakeDevice(params: {
     getConflicts: async () => Array.from(node.conflicts.values()),
     putConflict: async (c) => {
       node.conflicts.set(c.conflictId, c);
+    },
+    resolveConflictAtomically: async ({ conflictId, now, chooseText, buildOp }) => {
+      const conflict = node.conflicts.get(conflictId);
+      if (!conflict) return false;
+      const chosenText = chooseText({ ...conflict });
+      const staged: Array<() => void> = [];
+      let book: BookRecord | undefined;
+      let highlight: Highlight | undefined;
+      let updatedHighlight: Highlight | undefined;
+
+      if (conflict.entityType === 'book_notes') {
+        book = Array.from(node.books.values()).find(
+          (b) => b.contentSha256?.toLowerCase() === conflict.bookSha256.toLowerCase()
+        );
+        if (book) {
+          if (node.failNextResolveStage === 'domain') {
+            node.failNextResolveStage = undefined;
+            throw new Error('Simulated domain write failure during conflict resolution');
+          }
+          const nextBook = { ...book, personalNotes: chosenText };
+          staged.push(() => {
+            node.books.set(nextBook.id, nextBook);
+          });
+        }
+      } else if (conflict.entityType === 'highlight_note') {
+        const hlId = conflict.entityKey.replace(/^highlight_note:/, '');
+        highlight = node.highlights.get(hlId);
+        if (highlight) {
+          book = node.books.get(highlight.bookId);
+          updatedHighlight = { ...highlight, note: chosenText, updatedAt: now };
+          if (node.failNextResolveStage === 'domain') {
+            node.failNextResolveStage = undefined;
+            throw new Error('Simulated domain write failure during conflict resolution');
+          }
+          const nextHl = { ...updatedHighlight };
+          staged.push(() => {
+            node.highlights.set(nextHl.id, nextHl);
+          });
+        }
+      }
+
+      const op = buildOp({ conflict, chosenText, book, highlight, updatedHighlight });
+      if (op) {
+        if (node.failNextResolveStage === 'outbox') {
+          node.failNextResolveStage = undefined;
+          throw new Error('Simulated outbox enqueue failure during conflict resolution');
+        }
+        if (node.state?.enabled && node.state.groupId && node.state.syncKey) {
+          if (op.data) assertNoForbiddenSyncData(op.data);
+          const hlcGen = createHlcGenerator(node.state.deviceId, node.state.lastHlc);
+          const entityHlcs = normalizeEntityHlcs(node.state.entityHlcs);
+          let nextSeq = node.state.nextSeq;
+          let baseHlc: string | undefined;
+          if (op.includeBaseHlc === 'book_notes' && op.bookSha256) {
+            baseHlc = entityHlcs.bookNotes[op.bookSha256];
+          } else if (op.includeBaseHlc === 'highlight_note') {
+            baseHlc = entityHlcs.highlights[op.entityId];
+          }
+          const hlc = hlcGen.tick(now);
+          const opId = `op-${crypto.randomUUID()}`;
+          const deviceSeq = nextSeq++;
+          const item: SyncOutboxItem = {
+            opId,
+            deviceSeq,
+            entityType: op.entityType,
+            entityId: op.entityId,
+            ...(op.bookSha256 ? { bookSha256: op.bookSha256.toLowerCase() } : {}),
+            action: op.action,
+            hlc,
+            ...(baseHlc ? { baseHlc } : {}),
+            payload: {
+              opId,
+              senderDeviceId: node.state.deviceId,
+              deviceSeq,
+              hlc,
+              ...(baseHlc ? { baseHlc } : {}),
+              entityType: op.entityType,
+              entityId: op.entityId,
+              ...(op.bookSha256 ? { bookSha256: op.bookSha256.toLowerCase() } : {}),
+              action: op.action,
+              ...(op.data !== undefined ? { data: op.data } : {}),
+            },
+            createdAt: now,
+            attempts: 0,
+            nextRetryAt: now,
+            status: 'pending',
+          };
+          if (op.action === 'upsert') {
+            if (op.entityType === 'book_notes' && op.bookSha256) {
+              entityHlcs.bookNotes[op.bookSha256.toLowerCase()] = hlc;
+            } else if (op.entityType === 'highlight') {
+              entityHlcs.highlights[op.entityId] = hlc;
+            }
+          }
+          const nextState: SyncStateRecord = {
+            ...node.state,
+            nextSeq,
+            lastHlc: hlcGen.current(),
+            entityHlcs,
+          };
+          staged.push(() => {
+            node.outbox.set(opId, item);
+            node.state = nextState;
+          });
+        }
+      }
+
+      if (node.failNextResolveStage === 'conflict') {
+        node.failNextResolveStage = undefined;
+        throw new Error('Simulated conflict update failure during conflict resolution');
+      }
+      staged.push(() => {
+        node.conflicts.set(conflict.conflictId, { ...conflict, resolved: true });
+      });
+
+      for (const fn of staged) fn();
+      return true;
     },
     getAppliedOp: async (opId) => node.appliedOps.get(opId),
     pruneAppliedOpsBefore: async (cutoffMs, limit = 200) => {
@@ -589,6 +707,7 @@ describe('Phase 2C SyncEngine + Real Phase 2B Relay Integration', () => {
       ENVIRONMENT: 'production',
       ALLOWED_ORIGINS: ORIGIN,
       RATE_LIMIT_SALT: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+      PAIRING_LOOKUP_SECRET: '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff',
     };
 
     relayFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -3719,6 +3838,199 @@ describe('Phase 2C SyncEngine + Real Phase 2B Relay Integration', () => {
     expect(cAfter.revokedAt).toBe(cRevokedAt); // never un-revoked!
     expect(cAfter.lastSeenAt).toBe(1000); // revoked peer metadata untouched!
 
+    // 5. N2: Unreasonable future lastSeenAt values (> +5 min) are rejected without mutating local state,
+    //    while timestamps within the +5 min skew allowance update monotonically.
+    const aBeforeFuture = devB.devices.get(devA.state!.deviceId)!.lastSeenAt!;
+    const setALastSeenOverride = (value: number) => {
+      listDevicesOverride = async (res) => {
+        const json = (await res.json()) as {
+          groupId: string;
+          currentKeyEpoch: number;
+          devices: Array<{
+            deviceId: string;
+            pubSignJwk: JsonWebKey;
+            keyEpochHint: number;
+            createdAt: number;
+            lastSeenAt: number;
+            revokedAt: number | null;
+          }>;
+        };
+        return new Response(
+          JSON.stringify({
+            ...json,
+            devices: json.devices.map((d) =>
+              d.deviceId === devA.state!.deviceId ? { ...d, lastSeenAt: value } : d
+            ),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+    };
+
+    // +5 min + 1 ms -> rejected
+    advance(61_000);
+    setALastSeenOverride(clockMs + 5 * 60_000 + 1);
+    await devB.engine.refreshDevicePresence({ force: true });
+    expect(devB.devices.get(devA.state!.deviceId)!.lastSeenAt).toBe(aBeforeFuture);
+
+    // +1 year -> rejected
+    advance(61_000);
+    setALastSeenOverride(clockMs + 365 * 24 * 60 * 60_000);
+    await devB.engine.refreshDevicePresence({ force: true });
+    expect(devB.devices.get(devA.state!.deviceId)!.lastSeenAt).toBe(aBeforeFuture);
+
+    // Exact +5 min boundary -> accepted monotonically (pinned keys still untouched)
+    advance(61_000);
+    const allowedFuture = clockMs + 5 * 60_000;
+    setALastSeenOverride(allowedFuture);
+    await devB.engine.refreshDevicePresence({ force: true });
+    const aAfterAllowed = devB.devices.get(devA.state!.deviceId)!;
+    expect(aAfterAllowed.lastSeenAt).toBe(allowedFuture);
+    expect(JSON.stringify(aAfterAllowed.identitySignPubJwk)).toBe(pinnedASign);
+    expect(JSON.stringify(aAfterAllowed.identityEcdhPubJwk)).toBe(pinnedAEcdh);
+
     listDevicesOverride = null;
+  });
+
+  it('L16: resolves conflicts atomically with full rollback on failure and preserves isConflictResolution', async () => {
+    const devA = createFakeDevice({ name: 'Conflict-A', fetchImpl: relayFetch, now: () => clockMs });
+    const devB = createFakeDevice({ name: 'Conflict-B', fetchImpl: relayFetch, now: () => clockMs });
+    await pairNodes(devA, devB, advance);
+
+    const bookA = makeBook('book-l16-a', BOOK_SHA);
+    bookA.personalNotes = 'Local A note';
+    devA.books.set(bookA.id, bookA);
+    const bookB = makeBook('book-l16-b', BOOK_SHA);
+    bookB.personalNotes = 'Local A note';
+    devB.books.set(bookB.id, bookB);
+
+    const hlA: Highlight = {
+      id: 'hl-l16-1',
+      bookId: bookA.id,
+      quote: 'Passage',
+      note: 'Local highlight note',
+      color: 'amber',
+      locationLabel: 'Ch 1',
+      percentage: 10,
+      createdAt: clockMs,
+      updatedAt: clockMs,
+    };
+    devA.highlights.set(hlA.id, { ...hlA });
+    devB.highlights.set(hlA.id, { ...hlA, bookId: bookB.id });
+
+    const noteConflict: SyncConflictRecord = {
+      conflictId: 'conflict-l16-book',
+      entityType: 'book_notes',
+      entityKey: `book_notes:${BOOK_SHA}`,
+      bookSha256: BOOK_SHA,
+      localText: 'Local A note',
+      remoteText: 'Remote B note',
+      localHlc: `${clockMs}-0001-${devA.state!.deviceId}`,
+      remoteHlc: `${clockMs}-0001-${devB.state!.deviceId}`,
+      remoteDeviceId: devB.state!.deviceId,
+      remoteDeviceName: 'Conflict-B',
+      detectedAt: clockMs,
+      resolved: false,
+    };
+    devA.conflicts.set(noteConflict.conflictId, noteConflict);
+
+    // Non-existent conflict ID is a safe no-op
+    await devA.engine.resolveConflict('does-not-exist', 'keep_local');
+    expect(devA.outbox.size).toBe(0);
+
+    // Inject failure at each write stage: domain, outbox, conflict. Every stage must roll back cleanly.
+    const seqBefore = devA.state!.nextSeq;
+    const hlcBefore = devA.state!.lastHlc;
+    for (const stage of ['domain', 'outbox', 'conflict'] as const) {
+      devA.failNextResolveStage = stage;
+      await expect(
+        devA.engine.resolveConflict(noteConflict.conflictId, 'merged', 'Should roll back')
+      ).rejects.toThrow();
+      expect(devA.books.get(bookA.id)!.personalNotes).toBe('Local A note');
+      expect(devA.outbox.size).toBe(0);
+      expect(devA.state!.nextSeq).toBe(seqBefore);
+      expect(devA.state!.lastHlc).toBe(hlcBefore);
+      expect(devA.conflicts.get(noteConflict.conflictId)!.resolved).toBe(false);
+    }
+
+    // Successful book_notes resolution updates book, enqueues outbox with isConflictResolution: true, and marks resolved
+    advance(5_000);
+    await devA.engine.resolveConflict(noteConflict.conflictId, 'merged', 'Resolved A+B note');
+    expect(devA.books.get(bookA.id)!.personalNotes).toBe('Resolved A+B note');
+    expect(devA.conflicts.get(noteConflict.conflictId)!.resolved).toBe(true);
+    expect(devA.outbox.size).toBe(1);
+    const bookOp = Array.from(devA.outbox.values())[0];
+    expect(bookOp.entityType).toBe('book_notes');
+    expect(bookOp.payload.data?.isConflictResolution).toBe(true);
+    expect(bookOp.payload.data?.personalNotes).toBe('Resolved A+B note');
+    expect(devA.state!.nextSeq).toBe(seqBefore + 1);
+
+    // Propagates cleanly to devB without creating a recursive conflict
+    await devA.engine.syncNow();
+    await devB.engine.syncNow();
+    expect(devB.books.get(bookB.id)!.personalNotes).toBe('Resolved A+B note');
+    expect(devB.conflicts.size).toBe(0);
+
+    // Successful highlight_note resolution + rollback check
+    const hlConflict: SyncConflictRecord = {
+      conflictId: 'conflict-l16-hl',
+      entityType: 'highlight_note',
+      entityKey: `highlight_note:${hlA.id}`,
+      bookSha256: BOOK_SHA,
+      localText: 'Local highlight note',
+      remoteText: 'Remote highlight note',
+      localHlc: `${clockMs}-0002-${devA.state!.deviceId}`,
+      remoteHlc: `${clockMs}-0002-${devB.state!.deviceId}`,
+      remoteDeviceId: devB.state!.deviceId,
+      remoteDeviceName: 'Conflict-B',
+      detectedAt: clockMs,
+      resolved: false,
+    };
+    devA.conflicts.set(hlConflict.conflictId, hlConflict);
+    devA.failNextResolveStage = 'conflict';
+    await expect(
+      devA.engine.resolveConflict(hlConflict.conflictId, 'use_remote')
+    ).rejects.toThrow();
+    expect(devA.highlights.get(hlA.id)!.note).toBe('Local highlight note');
+    expect(devA.outbox.size).toBe(0);
+    expect(devA.conflicts.get(hlConflict.conflictId)!.resolved).toBe(false);
+
+    advance(5_000);
+    await devA.engine.resolveConflict(hlConflict.conflictId, 'use_remote');
+    expect(devA.highlights.get(hlA.id)!.note).toBe('Remote highlight note');
+    expect(devA.conflicts.get(hlConflict.conflictId)!.resolved).toBe(true);
+    expect(devA.outbox.size).toBe(1);
+    const hlOp = Array.from(devA.outbox.values())[0];
+    expect(hlOp.entityType).toBe('highlight');
+    expect(hlOp.payload.data?.isConflictResolution).toBe(true);
+    expect(hlOp.payload.data?.note).toBe('Remote highlight note');
+
+    await devA.engine.syncNow();
+    await devB.engine.syncNow();
+    expect(devB.highlights.get(hlA.id)!.note).toBe('Remote highlight note');
+    expect(devB.conflicts.size).toBe(0);
+
+    // Unpaired device still resolves locally and marks resolved without queueing outbox ops
+    const unpaired = createFakeDevice({ name: 'Unpaired-L16', fetchImpl: relayFetch, now: () => clockMs });
+    const localBook = makeBook('book-l16-local', BOOK_SHA);
+    localBook.personalNotes = 'Draft 1';
+    unpaired.books.set(localBook.id, localBook);
+    unpaired.conflicts.set('c-unpaired', {
+      conflictId: 'c-unpaired',
+      entityType: 'book_notes',
+      entityKey: `book_notes:${BOOK_SHA}`,
+      bookSha256: BOOK_SHA,
+      localText: 'Draft 1',
+      remoteText: 'Draft 2',
+      localHlc: `${clockMs}-0001-local`,
+      remoteHlc: `${clockMs}-0001-dev-other`,
+      remoteDeviceId: 'dev-other',
+      detectedAt: clockMs,
+      resolved: false,
+    });
+    await unpaired.engine.resolveConflict('c-unpaired', 'use_remote');
+    expect(unpaired.books.get(localBook.id)!.personalNotes).toBe('Draft 2');
+    expect(unpaired.conflicts.get('c-unpaired')!.resolved).toBe(true);
+    expect(unpaired.outbox.size).toBe(0);
   });
 });

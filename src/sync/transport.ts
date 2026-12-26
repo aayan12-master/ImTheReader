@@ -64,7 +64,6 @@ export interface RelayPairStatusResponse {
   commitB?: string | null;
   revealA?: PairingRevealA | null;
   revealB?: PairingRevealB | null;
-  encDeviceInfoB?: string | null;
 }
 
 export interface RelayPairRevealResponse {
@@ -262,7 +261,6 @@ export class RelayTransport {
       lookupId: string;
       commitB: string;
       pubSignB: JsonWebKey;
-      encDeviceInfoB?: string;
     }
   ): Promise<RelayPairClaimResponse> {
     return this.#request({ method: 'POST', path: '/v1/pair/claim', body, auth });

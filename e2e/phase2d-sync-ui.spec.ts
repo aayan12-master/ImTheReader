@@ -28,6 +28,7 @@ async function startLocalRelay(allowedOrigin: string): Promise<LocalRelayServer>
     ALLOW_INSECURE_HTTP: 'true',
     ALLOWED_ORIGINS: allowedOrigin,
     RATE_LIMIT_SALT: 'e2e-test-salt-0123456789abcdef0123456789abcdef',
+    PAIRING_LOOKUP_SECRET: 'e2e-test-lookup-secret-0123456789abcdef0123456789abcdef',
   };
 
   const server = http.createServer(async (req, res) => {

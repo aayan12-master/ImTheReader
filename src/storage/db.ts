@@ -1405,6 +1405,95 @@ export async function runAtomicRemoteSyncTransaction<T>(
   return result;
 }
 
+export interface AtomicConflictResolutionContext {
+  conflict: SyncConflictRecord;
+  chosenText: string;
+  book?: BookRecord;
+  highlight?: Highlight;
+  updatedHighlight?: Highlight;
+}
+
+/**
+ * Resolves a sync conflict inside ONE atomic IndexedDB readwrite transaction:
+ * reads the conflict + target book/highlight, updates the local record, enqueues
+ * the outbound sync operation (preserving HLC/seq/entityHlcs), and marks the
+ * conflict `resolved: true`. Any failure aborts the entire transaction so no
+ * partial write can commit.
+ */
+export async function runAtomicConflictResolutionTransaction(params: {
+  conflictId: string;
+  now: number;
+  chooseText: (conflict: SyncConflictRecord) => string;
+  buildOp: (ctx: AtomicConflictResolutionContext) => LocalSyncOpDescriptor | null;
+}): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(
+    ['books', 'highlights', 'syncState', 'syncOutbox', 'syncTombstones', 'syncConflicts'],
+    'readwrite'
+  );
+
+  try {
+    const conflictStore = tx.objectStore('syncConflicts');
+    const conflict = await conflictStore.get(params.conflictId);
+    if (!conflict) {
+      await tx.done;
+      return false;
+    }
+
+    const chosenText = params.chooseText(conflict);
+    let book: BookRecord | undefined;
+    let highlight: Highlight | undefined;
+    let updatedHighlight: Highlight | undefined;
+
+    if (conflict.entityType === 'book_notes') {
+      const books = await tx.objectStore('books').getAll();
+      book = books.find(
+        (b) => b.contentSha256?.toLowerCase() === conflict.bookSha256.toLowerCase()
+      );
+      if (book) {
+        await tx.objectStore('books').put({ ...book, personalNotes: chosenText });
+      }
+    } else if (conflict.entityType === 'highlight_note') {
+      const hlId = conflict.entityKey.replace(/^highlight_note:/, '');
+      highlight = await tx.objectStore('highlights').get(hlId);
+      if (highlight) {
+        book = await tx.objectStore('books').get(highlight.bookId);
+        updatedHighlight = { ...highlight, note: chosenText, updatedAt: params.now };
+        await tx.objectStore('highlights').put(updatedHighlight);
+      }
+    }
+
+    const op = params.buildOp({
+      conflict,
+      chosenText,
+      book,
+      highlight,
+      updatedHighlight,
+    });
+    if (op) {
+      await enqueueLocalOpsInTx(
+        tx.objectStore('syncState'),
+        tx.objectStore('syncOutbox'),
+        tx.objectStore('syncTombstones'),
+        [op],
+        params.now
+      );
+    }
+
+    await conflictStore.put({ ...conflict, resolved: true });
+    await tx.done;
+    return true;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Transaction may already be aborting or inactive
+    }
+    await tx.done.catch(() => undefined);
+    throw err;
+  }
+}
+
 export async function getAllSyncOutboxItems(): Promise<SyncOutboxItem[]> {
   const db = await getDB();
   return db.getAll('syncOutbox');

@@ -41,7 +41,7 @@ import {
   assertSafeId,
   assertSha256Hex,
   clampPairTtlMs,
-  validateEncDeviceInfo,
+  rejectUnsupportedEncDeviceInfo,
   validateRosterSig,
   validateWrappedBundleJson,
 } from '../validation.ts';
@@ -58,7 +58,6 @@ interface PairingRow {
   claimer_device_id: string | null;
   claimer_e_pub_jwk: string | null;
   claimer_pub_sign_jwk: string | null;
-  enc_device_info: string | null;
   wrapped_bundle_json: string | null;
   roster_sig: string | null;
   created_at: number;
@@ -389,7 +388,7 @@ export async function handlePairClaim(
   const storageLookupId = await derivePairingStorageLookupId(clientLookupId, env);
   const commitB = assertSha256Hex(body.commitB, 'commitB');
   const pubSignB = await validatePublicP256Jwk(body.pubSignB, 'sign', 'pubSignB');
-  const encDeviceInfoB = validateEncDeviceInfo(body.encDeviceInfoB);
+  rejectUnsupportedEncDeviceInfo(body.encDeviceInfoB);
   const claimSlotJson = JSON.stringify({
     v: PAIRING_PROTOCOL_VERSION,
     commitB,
@@ -447,8 +446,7 @@ export async function handlePairClaim(
          attempts = attempts + 1,
          claimer_device_id = ?,
          claimer_e_pub_jwk = ?,
-         claimer_pub_sign_jwk = ?,
-         enc_device_info = ?
+         claimer_pub_sign_jwk = ?
      WHERE lookup_id = ?
        AND status = 'waiting'
        AND expires_at > ?
@@ -460,7 +458,6 @@ export async function handlePairClaim(
       authHeaders.deviceId,
       claimSlotJson,
       JSON.stringify(pubSignB),
-      encDeviceInfoB,
       storageLookupId,
       nowMs,
       PAIR_MAX_ATTEMPTS,
@@ -593,7 +590,6 @@ export async function handlePairStatus(
       commitB: claimSlot?.commitB ?? null,
       revealA: initSlot.revealA ?? null,
       revealB: claimSlot?.revealB ?? null,
-      encDeviceInfoB: row.enc_device_info,
     },
     200,
     corsOrigin,

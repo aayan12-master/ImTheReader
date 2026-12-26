@@ -38,14 +38,14 @@ Returns `200 { "ok": true, "apiVersion": 1, "pairingProtocolVersion": 2 }`.
 Creates a 5-minute, single-use Pairing Protocol v2 slot (atomically capped at `5` active slots per group and `16` active devices per group).
 - **New group bootstrap:** If `groupId` does not exist yet, requires `pubSignA` (P-256 public JWK) and self-signature verified against `pubSignA`. Enforces `pair_init_new` D1 HMAC-IP limit (`10 / 10 min`). Atomically creates `groups`, `devices`, and `pairings`.
 - **Existing group:** Requires registered, non-revoked member authentication for that `groupId`. Enforces `pair_init_existing` D1 HMAC-IP limit (`20 / 10 min`) and atomically enforces both `MAX_DEVICES_PER_GROUP = 16` (`409 max_devices_reached`) and `PAIR_MAX_ACTIVE_PER_GROUP = 5` (`429 too_many_active_pairings`).
-- **Body (≤ 64 KB):** `{ v: 2, lookupId, groupId, commitA, pubSignA?, ttlMs? }` (`v` must be `2`; `lookupId` = 64-hex lowercase SHA-256, stored server-side as HMAC-SHA-256 with `PAIRING_LOOKUP_SECRET`; `commitA` = 64-hex SHA-256 commitment; `ttlMs` clamped to `60_000..300_000`).
+- **Body (≤ 64 KB):** `{ v: 2, lookupId, groupId, commitA, pubSignA?, ttlMs? }` (`v` must be `2`; `lookupId` = 64-hex lowercase SHA-256, stored server-side as HMAC-SHA-256 with the mandatory dedicated `PAIRING_LOOKUP_SECRET` — required in every environment, ≥ 16 trimmed chars, never derived from `RATE_LIMIT_SALT`; `commitA` = 64-hex SHA-256 commitment; `ttlMs` clamped to `60_000..300_000`).
 - **Response:** `201 { v: 2, pairingId, groupId, expiresAt, status: "waiting", currentKeyEpoch }`.
 
 ### `POST /v1/pair/claim`
 Device B atomically claims a waiting v2 pairing slot (single-use; checks legacy v1 incompatibility before mutating status).
 - **Auth:** Self-signed with `pubSignB` inside body + `X-Sync-*` headers (`claim:<deviceIdB>` nonce namespace).
 - **Rate limits:** Edge `PAIR_RATE_LIMITER` + D1 HMAC-IP bucket (`10 / 10 min` per hashed IP) + max `5` failed/tampered attempts per pairing slot (`429 pairing_locked`).
-- **Body (≤ 64 KB):** `{ v: 2, lookupId, commitB, pubSignB, encDeviceInfoB? }` (`encDeviceInfoB` opaque ciphertext/base64 string ≤ 4,096 chars).
+- **Body (≤ 64 KB):** `{ v: 2, lookupId, commitB, pubSignB }` (any non-null `encDeviceInfoB` is rejected with `400 invalid_device_info`; device labels travel only inside encrypted `device_meta` packets after approval).
 - **Response:** `200 { v: 2, pairingId, groupId, initiatorDeviceId, commitA, pubSignA, expiresAt }`.
 - **Errors:** `400 unsupported_pairing_version`, `404 pairing_not_found`, `409 pairing_already_used` / `pairing_incompatible` / `device_already_exists`, `410 pairing_expired`, `429 pairing_locked` / `rate_limited`.
 
@@ -57,7 +57,7 @@ Strict commit-before-reveal endpoint (optimistic CAS prevents replay/substitutio
 
 ### `GET /v1/pair/:pairingId/status`
 Polled by initiating Device A (must be authenticated, non-revoked, and `pairing.initiator_device_id === deviceId`).
-- **Response:** `200 { v: 2, pairingId, status: "waiting" | "claimed" | "approved" | "expired", expiresAt, claimerDeviceId?, pubSignB?, commitB?, revealA?, revealB?, encDeviceInfoB? }`.
+- **Response:** `200 { v: 2, pairingId, status: "waiting" | "claimed" | "approved" | "expired", expiresAt, claimerDeviceId?, pubSignB?, commitB?, revealA?, revealB? }`.
 
 ### `POST /v1/pair/:pairingId/approve`
 Called by Device A **after** both reveals complete and the user verifies the 6-digit transcript-bound SAS code.

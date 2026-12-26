@@ -218,12 +218,11 @@ function getRateLimitSalt(env: Env): string {
 }
 
 /**
- * Derives the D1 storage lookup key using a server-side secret HMAC so a D1-only
- * dump cannot brute-force pairing lookup IDs offline.
- * When `PAIRING_LOOKUP_SECRET` is configured (non-empty), it must be >= 16 chars
- * or the Worker fails closed (`500 server_misconfigured`) — never silently falling
- * back to `RATE_LIMIT_SALT`. When omitted/empty, falls back to the validated
- * `RATE_LIMIT_SALT` with strict domain separation.
+ * Derives the D1 storage lookup key using a mandatory dedicated server-side
+ * secret HMAC so a D1-only dump cannot brute-force pairing lookup IDs offline.
+ * `PAIRING_LOOKUP_SECRET` is required in every environment (missing, empty,
+ * whitespace-only, or < 16 trimmed characters fail closed with `500
+ * server_misconfigured`). Never falls back to `RATE_LIMIT_SALT`.
  */
 export async function derivePairingStorageLookupId(
   clientLookupId: string,
@@ -231,15 +230,14 @@ export async function derivePairingStorageLookupId(
 ): Promise<string> {
   const dedicatedRaw = env.PAIRING_LOOKUP_SECRET;
   const dedicated = typeof dedicatedRaw === 'string' ? dedicatedRaw.trim() : '';
-  if (dedicated.length > 0 && dedicated.length < 16) {
+  if (dedicated.length < 16) {
     throw new ApiError(
       500,
       'server_misconfigured',
-      'PAIRING_LOOKUP_SECRET must be at least 16 characters when configured.'
+      'PAIRING_LOOKUP_SECRET secret must be configured (>= 16 characters).'
     );
   }
-  const secret = dedicated.length >= 16 ? dedicated : getRateLimitSalt(env);
-  return hmacSha256Hex(secret, `imthereader-pair-lookup-storage-v2:${clientLookupId}`);
+  return hmacSha256Hex(dedicated, `imthereader-pair-lookup-storage-v2:${clientLookupId}`);
 }
 
 export async function getHashedClientKey(

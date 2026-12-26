@@ -62,7 +62,6 @@ export const MAX_BATCH_PACKETS = 50;
 export const MAX_PUSH_BODY_BYTES = 1024 * 1024; // 1 MB
 export const MAX_CONTROL_BODY_BYTES = 64 * 1024; // 64 KB
 export const MAX_GROUP_MAILBOX_BYTES = 25 * 1024 * 1024; // 25 MB
-export const MAX_ENC_DEVICE_INFO_CHARS = 4096;
 export const MAX_WRAPPED_BUNDLE_JSON_CHARS = 8192;
 export const MAX_ACK_IDS = 100;
 export const MAX_PULL_LIMIT = 50;
