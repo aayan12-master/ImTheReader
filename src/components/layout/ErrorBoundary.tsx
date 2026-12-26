@@ -37,6 +37,27 @@ export class ErrorBoundary extends React.Component<
     } catch {
       // Ignore restricted storage errors
     }
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.onLine &&
+      'serviceWorker' in navigator
+    ) {
+      void navigator.serviceWorker
+        .getRegistration()
+        .then((reg) =>
+          reg
+            ? Promise.race([
+                reg.update().catch(() => undefined),
+                new Promise<void>((resolve) => window.setTimeout(resolve, 500)),
+              ])
+            : undefined
+        )
+        .catch(() => undefined)
+        .finally(() => {
+          window.location.reload();
+        });
+      return;
+    }
     window.location.reload();
   };
 

@@ -6,6 +6,22 @@ import { ErrorBoundary, PRELOAD_RELOAD_KEY } from './components/layout/ErrorBoun
 
 const PRELOAD_RELOAD_COOLDOWN_MS = 60_000;
 
+async function checkForServiceWorkerUpdate(): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.onLine || !('serviceWorker' in navigator)) {
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) return;
+    await Promise.race([
+      reg.update().catch(() => undefined),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 500)),
+    ]);
+  } catch {
+    // Never block recovery reload on SW update check errors
+  }
+}
+
 window.addEventListener('vite:preloadError', (event) => {
   let lastReloadAt = 0;
   try {
@@ -27,7 +43,9 @@ window.addEventListener('vite:preloadError', (event) => {
   }
 
   event.preventDefault();
-  window.location.reload();
+  void checkForServiceWorkerUpdate().finally(() => {
+    window.location.reload();
+  });
 });
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
